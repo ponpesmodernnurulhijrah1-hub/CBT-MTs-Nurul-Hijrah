@@ -308,6 +308,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
     : subjects[0] || '';
   const activeSubject = lockedSubject || validSelected;
   const pasteEditorRef = useRef<HTMLDivElement | null>(null);
+  const isDomTypingRef = useRef(false);
 
   const [studioMode, setStudioMode] = useState<StudioMode>('extract');
   const [rawHtmlContent, setRawHtmlContent] = useState('');
@@ -341,7 +342,11 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
   });
 
   useEffect(() => {
-    if (studioMode === 'extract' && pasteEditorRef.current && rawHtmlContent) {
+    if (isDomTypingRef.current) {
+      isDomTypingRef.current = false;
+      return;
+    }
+    if (studioMode === 'extract' && pasteEditorRef.current) {
       if (pasteEditorRef.current.innerHTML !== rawHtmlContent) {
         pasteEditorRef.current.innerHTML = rawHtmlContent;
       }
@@ -639,8 +644,8 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
     }
   };
 
-  const handleAIGenerate = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleAIGenerate = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!genTopik.trim()) {
       setErrorMsg('Isi topik, kompetensi, atau teks bacaan materi terlebih dahulu.');
       return;
@@ -824,6 +829,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
       setRawHtmlContent('');
       setAttachedImages([]);
       setFileName(null);
+      setLastFileMeta(null);
       if (pasteEditorRef.current) pasteEditorRef.current.innerHTML = '';
 
       if (saveResult && saveResult.syncedToCloud === false) {
@@ -1016,7 +1022,14 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
                 ref={pasteEditorRef}
                 contentEditable
                 onPaste={handlePasteImages}
-                onInput={(e) => setRawHtmlContent(e.currentTarget.innerHTML)}
+                onInput={(e) => {
+                  isDomTypingRef.current = true;
+                  const nextHtml = e.currentTarget.innerHTML;
+                  setRawHtmlContent(nextHtml);
+                  if (!nextHtml.trim()) {
+                    setLastFileMeta(null);
+                  }
+                }}
                 data-placeholder="Tempel soal dari Microsoft Word, web, atau screenshot di sini (Ctrl+V)..."
                 className="rich-question-content glass-input min-h-[150px] max-h-[320px] overflow-y-auto rounded-2xl p-3.5 text-sm text-slate-900"
               />
@@ -1187,19 +1200,40 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
         {errorMsg && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800">
             <span>{errorMsg}</span>
-            {studioMode === 'extract' && (
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {studioMode === 'extract' ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={isParsing || isReadingFile}
+                    onClick={handleAIParse}
+                    className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>Coba Lagi Smart AI (Gratis)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isParsing || isReadingFile}
+                    onClick={handleLocalParse}
+                    className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-1.5 font-semibold text-red-800 hover:bg-red-100/60 disabled:opacity-50"
+                  >
+                    <Wand2 className="h-3.5 w-3.5" />
+                    <span>Deteksi Cerdas Lokal (Offline)</span>
+                  </button>
+                </>
+              ) : (
                 <button
                   type="button"
                   disabled={isParsing || isReadingFile}
-                  onClick={handleAIParse}
+                  onClick={() => handleAIGenerate()}
                   className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
-                  <span>Coba Lagi Smart AI (Gratis)</span>
+                  <span>Coba Lagi Generate AI (Gratis)</span>
                 </button>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         )}
         {successMsg && (

@@ -42,29 +42,30 @@ import { SyncStatusIndicator } from './SyncStatusIndicator';
 import { printPrivacySafeTeacherDirectory } from '../utils/exportHelpers';
 import { hashCredential } from '../utils/crypto';
 import { getTeacherSubjects } from '../utils/storeSyncUtils';
+import { retryLazyImport } from '../utils/connectionUtils';
 import { useActiveMotionFlag, useLiquidMorphPill, useTabSlideDirection } from '../hooks/useLiquidMotion';
 
 const BankSoalPanel = lazy(() =>
-  import('./BankSoalPanel').then((m) => ({ default: m.BankSoalPanel }))
+  retryLazyImport(() => import('./BankSoalPanel').then((m) => ({ default: m.BankSoalPanel })))
 );
 const JadwalTesPanel = lazy(() =>
-  import('./JadwalTesPanel').then((m) => ({ default: m.JadwalTesPanel }))
+  retryLazyImport(() => import('./JadwalTesPanel').then((m) => ({ default: m.JadwalTesPanel })))
 );
 const LiveMonitoringGrid = lazy(() =>
-  import('./LiveMonitoringGrid').then((m) => ({ default: m.LiveMonitoringGrid }))
+  retryLazyImport(() => import('./LiveMonitoringGrid').then((m) => ({ default: m.LiveMonitoringGrid })))
 );
 
 const TeacherAnalytics = lazy(() =>
-  import('./TeacherAnalytics').then((m) => ({ default: m.TeacherAnalytics }))
+  retryLazyImport(() => import('./TeacherAnalytics').then((m) => ({ default: m.TeacherAnalytics })))
 );
 const ResultsPanel = lazy(() =>
-  import('./ResultsPanel').then((m) => ({ default: m.ResultsPanel }))
+  retryLazyImport(() => import('./ResultsPanel').then((m) => ({ default: m.ResultsPanel })))
 );
 const SmartImportPanel = lazy(() =>
-  import('./SmartImportPanel').then((m) => ({ default: m.SmartImportPanel }))
+  retryLazyImport(() => import('./SmartImportPanel').then((m) => ({ default: m.SmartImportPanel })))
 );
 const SyncLogsPanel = lazy(() =>
-  import('./SyncLogsPanel').then((m) => ({ default: m.SyncLogsPanel }))
+  retryLazyImport(() => import('./SyncLogsPanel').then((m) => ({ default: m.SyncLogsPanel })))
 );
 
 const PanelFallback = () => (
@@ -311,6 +312,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     } finally {
       setIsLoggingIn(false);
     }
+  };
+
+  const handleAdminLogout = () => {
+    setEditingSubj(null);
+    setEditingCls(null);
+    setEditingTeacher(null);
+    setSubjFormError(null);
+    setClsFormError(null);
+    setGuruFormError(null);
+    setLoginError(null);
+    onSetLoggedAdmin(null);
   };
 
   // STRICT PRIVACY: Clean 2-Column Command Login with ZERO demo credentials / quick-login buttons
@@ -564,7 +576,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
             <button
               type="button"
-              onClick={() => onSetLoggedAdmin(null)}
+              onClick={handleAdminLogout}
               aria-label="Keluar Admin"
               className="btn-press lg:hidden min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/20 shrink-0"
             >
@@ -606,7 +618,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
           <button
             type="button"
-            onClick={() => onSetLoggedAdmin(null)}
+            onClick={handleAdminLogout}
             className="btn-press hidden lg:inline-flex mt-3 w-full items-center justify-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-3 py-2 text-xs font-semibold text-white hover:bg-white/20"
           >
             <LogOut className="h-3.5 w-3.5" />

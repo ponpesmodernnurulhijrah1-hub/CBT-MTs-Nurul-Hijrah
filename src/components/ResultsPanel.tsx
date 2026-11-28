@@ -58,6 +58,7 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
   const [essayScoreInput, setEssayScoreInput] = useState<number>(0);
   const [aiGradingLoading, setAiGradingLoading] = useState(false);
   const [aiGradingNote, setAiGradingNote] = useState<string | null>(null);
+  const [aiGradingError, setAiGradingError] = useState<string | null>(null);
   const [savingEssay, setSavingEssay] = useState(false);
   const [saveEssayError, setSaveEssayError] = useState<string | null>(null);
 
@@ -107,6 +108,7 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
     setEditingResult(r);
     setEssayScoreInput(r.skorEsai);
     setAiGradingNote(null);
+    setAiGradingError(null);
     setSaveEssayError(null);
   };
 
@@ -130,6 +132,7 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
 
     setAiGradingLoading(true);
     setAiGradingNote(null);
+    setAiGradingError(null);
     try {
       const items = essayDetails.map((ans) => {
         const snap = relatedExam?.questionsSnapshot.find((q) => q.id === ans.questionId);
@@ -148,7 +151,7 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
         setEssayScoreInput(result.data.suggestedPercent);
         setAiGradingNote(result.data.reason || 'Saran skor AI diterapkan.');
       } else {
-        setAiGradingNote(result.errorMessage || 'Gagal meminta saran skor AI.');
+        setAiGradingError(result.errorMessage || 'Gagal meminta saran skor AI. Coba lagi sebentar.');
       }
     } finally {
       setAiGradingLoading(false);
@@ -168,6 +171,7 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
       await onUpdateEssayScore(liveEditingResult.id, skorEsai, nilaiAkhir);
       setEditingResult(null);
       setAiGradingNote(null);
+      setAiGradingError(null);
     } catch (err) {
       setSaveEssayError(
         err instanceof Error ? err.message : 'Gagal menyimpan nilai esai ke server.'
@@ -669,6 +673,19 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
                   </div>
                   {aiGradingNote && (
                     <p className="text-[11px] text-emerald-800 max-w-md">{aiGradingNote}</p>
+                  )}
+                  {aiGradingError && (
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-red-700 max-w-md">
+                      <span>{aiGradingError}</span>
+                      <button
+                        type="button"
+                        disabled={aiGradingLoading}
+                        onClick={handleSuggestEssayScoreAI}
+                        className="underline font-semibold hover:text-red-900"
+                      >
+                        Coba Lagi
+                      </button>
+                    </div>
                   )}
                   {saveEssayError && (
                     <p className="text-[11px] font-medium text-red-700 max-w-md">{saveEssayError}</p>

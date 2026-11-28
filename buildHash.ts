@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 export function readSourceAppVersion(rootDir: string): string {
   try {
@@ -13,7 +13,22 @@ export function readSourceAppVersion(rootDir: string): string {
   } catch {
     // Fallback below
   }
-  return '2026.11.22-v7';
+  return '2026.11.24-v18';
+}
+
+export function readSourceAppSchemaVersion(rootDir: string): number {
+  try {
+    const versionFile = path.resolve(rootDir, 'src/config/version.ts');
+    const raw = fs.readFileSync(versionFile, 'utf8');
+    const match = raw.match(/APP_SCHEMA_VERSION\s*=\s*(\d+)/);
+    if (match?.[1]) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  } catch {
+    // Fallback below
+  }
+  return SCHEMA_VERSION;
 }
 
 function collectSourceFiles(dirPath: string, out: string[]) {
@@ -37,11 +52,15 @@ function collectSourceFiles(dirPath: string, out: string[]) {
  * source files so Vite's baked-in __APP_BUILD_HASH__ and Express's /api/version manifest
  * always match byte-for-byte when up to date and diverge immediately on any edit.
  */
-export function computeDeterministicSourceHash(rootDir: string, version: string): string {
-  const hash = crypto.createHash('sha256').update(`v:${version}:s:${SCHEMA_VERSION}`);
+export function computeDeterministicSourceHash(
+  rootDir: string,
+  version: string,
+  schemaVersion: number = readSourceAppSchemaVersion(rootDir)
+): string {
+  const hash = crypto.createHash('sha256').update(`v:${version}:s:${schemaVersion}`);
   const files: string[] = [];
   collectSourceFiles(path.resolve(rootDir, 'src'), files);
-  for (const rootFile of ['index.html', 'package.json', 'vite.config.ts']) {
+  for (const rootFile of ['index.html', 'package.json', 'vite.config.ts', 'server.ts', 'buildHash.ts']) {
     const p = path.resolve(rootDir, rootFile);
     if (fs.existsSync(p)) files.push(p);
   }
@@ -73,6 +92,7 @@ export function computeRuntimeVersionManifest(
   rootDir: string,
   preferDistManifest: boolean
 ): BuildManifest {
+  const sourceSchemaVersion = readSourceAppSchemaVersion(rootDir);
   if (preferDistManifest) {
     const distManifestPath = path.resolve(rootDir, 'dist/version.json');
     if (fs.existsSync(distManifestPath)) {
@@ -84,7 +104,7 @@ export function computeRuntimeVersionManifest(
             version: String(parsed.version),
             buildHash: hash,
             buildId: hash,
-            schemaVersion: Number(parsed.schemaVersion) || SCHEMA_VERSION,
+            schemaVersion: Number(parsed.schemaVersion) || sourceSchemaVersion,
             builtAt: parsed.builtAt,
           };
         }
@@ -95,11 +115,11 @@ export function computeRuntimeVersionManifest(
   }
 
   const version = readSourceAppVersion(rootDir);
-  const buildHash = computeDeterministicSourceHash(rootDir, version);
+  const buildHash = computeDeterministicSourceHash(rootDir, version, sourceSchemaVersion);
   return {
     version,
     buildHash,
     buildId: buildHash,
-    schemaVersion: SCHEMA_VERSION,
+    schemaVersion: sourceSchemaVersion,
   };
 }

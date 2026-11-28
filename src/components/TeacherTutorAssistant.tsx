@@ -126,12 +126,13 @@ export const TeacherTutorAssistant: React.FC<TeacherTutorAssistantProps> = ({
         { signal: controller.signal, timeoutMs: 25_000 }
       );
       const replyText = result.data?.reply;
+      const errorText = (result.errorMessage || result.data?.error || '').trim();
       if (result.ok && replyText) {
         setMessages((prev) => [...prev, { role: 'model', text: replyText }]);
-      } else if (result.errorMessage || result.data?.error) {
+      } else if (errorText) {
         setMessages((prev) => [
           ...prev,
-          { role: 'model', text: result.errorMessage || result.data?.error || '' },
+          { role: 'model', text: errorText },
         ]);
       } else if (localFallback) {
         setMessages((prev) => [...prev, { role: 'model', text: localFallback }]);

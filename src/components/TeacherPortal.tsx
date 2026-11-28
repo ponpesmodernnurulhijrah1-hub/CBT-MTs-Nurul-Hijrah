@@ -35,6 +35,7 @@ import type {
 import { SyncStatusIndicator } from './SyncStatusIndicator';
 import { exportExamResultsToExcel } from '../utils/exportHelpers';
 import { getTeacherSubjects } from '../utils/storeSyncUtils';
+import { retryLazyImport } from '../utils/connectionUtils';
 import { useActiveMotionFlag, useLiquidMorphPill, useTabSlideDirection } from '../hooks/useLiquidMotion';
 import type { TeacherTab } from './TeacherTutorAssistant';
 
@@ -48,29 +49,31 @@ const TEACHER_TAB_ORDER: readonly TeacherTab[] = [
 ];
 
 const BankSoalPanel = lazy(() =>
-  import('./BankSoalPanel').then((m) => ({ default: m.BankSoalPanel }))
+  retryLazyImport(() => import('./BankSoalPanel').then((m) => ({ default: m.BankSoalPanel })))
 );
 const JadwalTesPanel = lazy(() =>
-  import('./JadwalTesPanel').then((m) => ({ default: m.JadwalTesPanel }))
+  retryLazyImport(() => import('./JadwalTesPanel').then((m) => ({ default: m.JadwalTesPanel })))
 );
 const LiveMonitoringGrid = lazy(() =>
-  import('./LiveMonitoringGrid').then((m) => ({ default: m.LiveMonitoringGrid }))
+  retryLazyImport(() => import('./LiveMonitoringGrid').then((m) => ({ default: m.LiveMonitoringGrid })))
 );
 
 const TeacherAnalytics = lazy(() =>
-  import('./TeacherAnalytics').then((m) => ({ default: m.TeacherAnalytics }))
+  retryLazyImport(() => import('./TeacherAnalytics').then((m) => ({ default: m.TeacherAnalytics })))
 );
 const SmartImportPanel = lazy(() =>
-  import('./SmartImportPanel').then((m) => ({ default: m.SmartImportPanel }))
+  retryLazyImport(() => import('./SmartImportPanel').then((m) => ({ default: m.SmartImportPanel })))
 );
 const ResultsPanel = lazy(() =>
-  import('./ResultsPanel').then((m) => ({ default: m.ResultsPanel }))
+  retryLazyImport(() => import('./ResultsPanel').then((m) => ({ default: m.ResultsPanel })))
 );
 const TeacherTutorAssistant = lazy(() =>
-  import('./TeacherTutorAssistant').then((m) => ({ default: m.TeacherTutorAssistant }))
+  retryLazyImport(() =>
+    import('./TeacherTutorAssistant').then((m) => ({ default: m.TeacherTutorAssistant }))
+  )
 );
 const VideoTutorialModal = lazy(() =>
-  import('./VideoTutorialModal').then((m) => ({ default: m.VideoTutorialModal }))
+  retryLazyImport(() => import('./VideoTutorialModal').then((m) => ({ default: m.VideoTutorialModal })))
 );
 
 const TabLoading = () => (
@@ -201,6 +204,16 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     } finally {
       setIsLoggingIn(false);
     }
+  };
+
+  const handleTeacherLogout = () => {
+    setVideoModalOpen(false);
+    setWalkthroughStep(null);
+    setTutorOpen(false);
+    setExportStatusMsg(null);
+    setLoginError(null);
+    setSelectedTeacherSubject('');
+    onSetLoggedTeacher(null);
   };
 
   // STRICT PRIVACY: Clean 2-Column Login Card with ZERO demo credentials / quick-login hints
@@ -412,7 +425,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
             <button
               type="button"
-              onClick={() => onSetLoggedTeacher(null)}
+              onClick={handleTeacherLogout}
               aria-label="Keluar Akun Guru"
               className="btn-press lg:hidden min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/20 shrink-0"
             >
@@ -454,7 +467,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
           <button
             type="button"
-            onClick={() => onSetLoggedTeacher(null)}
+            onClick={handleTeacherLogout}
             className="btn-press hidden lg:inline-flex mt-3 w-full items-center justify-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-3 py-2 text-xs font-semibold text-white hover:bg-white/20"
           >
             <LogOut className="h-3.5 w-3.5" />

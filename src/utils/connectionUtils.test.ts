@@ -305,3 +305,61 @@ test('fetchAiJsonWithRetry fails over immediately on 404 to public backend origi
     }
   }
 });
+
+test('fetchAiJsonWithRetry does not mask later network failure with earlier 404 and supports ?ai_api= query origin', async () => {
+  resetPreferredAiOriginForTesting();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevStorage = (globalThis as { localStorage?: unknown }).localStorage;
+  const storageMap = new Map<string, string>();
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: (k: string) => storageMap.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, v);
+    },
+    removeItem: (k: string) => {
+      storageMap.delete(k);
+    },
+  };
+  (globalThis as { window?: unknown }).window = {
+    location: {
+      origin: 'https://static-host.example.com',
+      search: '?ai_api=https%3A%2F%2Fcustom-backend.example.com%2Fpath',
+    },
+  };
+
+  try {
+    const urls = resolveAiEndpointUrls('/api/gemini/parse-questions');
+    assert.equal(urls[0], 'https://static-host.example.com/api/gemini/parse-questions');
+    assert.ok(urls.includes('https://custom-backend.example.com/api/gemini/parse-questions'));
+    assert.equal(storageMap.get('cbt_ai_api_base'), 'https://custom-backend.example.com');
+
+    const failRes = await fetchAiJsonWithRetry({
+      url: '/api/gemini/parse-questions',
+      init: { method: 'POST', body: '{}' },
+      maxRetries: 0,
+      baseDelayMs: 5,
+      fetchImpl: (async (url: RequestInfo | URL) => {
+        if (String(url).startsWith('https://static-host.example.com')) {
+          return new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/plain' } });
+        }
+        throw new TypeError('Failed to fetch');
+      }) as typeof fetch,
+    });
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.status, 0);
+    assert.doesNotMatch(failRes.errorMessage || '', /HTTP 404/);
+    assert.match(failRes.errorMessage || '', /Koneksi jaringan/i);
+  } finally {
+    resetPreferredAiOriginForTesting();
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+    if (prevStorage === undefined) {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    } else {
+      (globalThis as { localStorage?: unknown }).localStorage = prevStorage;
+    }
+  }
+});

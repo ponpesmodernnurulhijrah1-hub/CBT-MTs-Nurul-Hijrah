@@ -779,6 +779,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
     let lastTelemetrySignature = `${faceWarningsRef.current}|${tabViolationsRef.current}|${faceStatusRef.current}`;
 
     // Adaptive Live Camera Preview Snapshot + Camera/Face Presence Check + Live Stream Sync loop
+    let lastFaceAlertAtMs = 0;
+    const FACE_ALERT_COOLDOWN_MS = 15_000;
     const proctorLoopId = window.setInterval(async () => {
       if (submittedRef.current || isProctorTickRunning) return;
       isProctorTickRunning = true;
@@ -787,6 +789,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
         const videoEl = videoRef.current;
         const canvasEl = snapshotCanvasRef.current;
         let currentFaceStatus = 'Wajah Terdeteksi';
+        let faceAlertMessage: string | null = null;
         let canvasReadyForSnapshot = false;
 
         if (videoEl && canvasEl && videoEl.readyState >= 2) {
@@ -812,23 +815,15 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
               const stdDev = pixels > 0 ? Math.sqrt(Math.max(0, sumSq / pixels - mean * mean)) : 0;
               if (mean < 12 && stdDev < 6) {
                 currentFaceStatus = 'Kamera Tertutup';
-                faceWarningsRef.current += 1;
-                setFaceWarnings(faceWarningsRef.current);
-                onProctorWarningRef.current?.(
-                  'Kamera depan tampak tertutup atau terlalu gelap. Pastikan wajah terlihat jelas.',
-                  'face'
-                );
+                faceAlertMessage =
+                  'Kamera depan tampak tertutup atau terlalu gelap. Pastikan wajah terlihat jelas.';
               } else if (cachedDetector) {
                 try {
                   const faces = await cachedDetector.detect(canvasEl);
                   if (!faces || faces.length === 0) {
                     currentFaceStatus = 'Wajah Tidak Terlihat';
-                    faceWarningsRef.current += 1;
-                    setFaceWarnings(faceWarningsRef.current);
-                    onProctorWarningRef.current?.(
-                      'Wajah tidak terdeteksi di kamera. Posisikan wajah di depan kamera.',
-                      'face'
-                    );
+                    faceAlertMessage =
+                      'Wajah tidak terdeteksi di kamera. Posisikan wajah di depan kamera.';
                   }
                 } catch {
                   // Native FaceDetector unavailable/unsupported on this context
@@ -843,6 +838,17 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
         const prevFaceStatus = faceStatusRef.current;
         faceStatusRef.current = currentFaceStatus;
         setFaceStatus(currentFaceStatus);
+
+        if (
+          faceAlertMessage &&
+          (currentFaceStatus !== prevFaceStatus ||
+            nowMs - lastFaceAlertAtMs >= FACE_ALERT_COOLDOWN_MS)
+        ) {
+          lastFaceAlertAtMs = nowMs;
+          faceWarningsRef.current += 1;
+          setFaceWarnings(faceWarningsRef.current);
+          onProctorWarningRef.current?.(faceAlertMessage, 'face');
+        }
 
         const currentTelemetrySignature = `${faceWarningsRef.current}|${tabViolationsRef.current}|${currentFaceStatus}`;
         const hasPriorityChange =

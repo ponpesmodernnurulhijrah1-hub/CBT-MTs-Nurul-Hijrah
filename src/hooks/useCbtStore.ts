@@ -428,10 +428,19 @@ async function commitFirestoreSetChunks<T extends Record<string, unknown>>(
 
 async function executeSingleMutation(op: PendingSyncMutation): Promise<void> {
   switch (op.type) {
-    case 'set':
+    case 'set': {
       if (!op.docId || !op.data) return;
-      await setDoc(doc(db, op.colName, op.docId), removeUndefinedFields(op.data));
+      const cleaned = removeUndefinedFields(op.data);
+      const docBytes = estimateJsonByteSize(cleaned);
+      if (docBytes > FIRESTORE_SAFE_DOC_MAX_BYTES) {
+        const kb = Math.round(docBytes / 1024);
+        throw new Error(
+          `DOC_TOO_LARGE: Ukuran data "${op.label || op.colName}" (${kb} KB) melebihi batas maksimal 950 KB per dokumen Firestore. Kompres atau kurangi ukuran gambar terlebih dahulu.`
+        );
+      }
+      await setDoc(doc(db, op.colName, op.docId), cleaned);
       return;
+    }
     case 'delete':
       if (!op.docId) return;
       await deleteDoc(doc(db, op.colName, op.docId));
@@ -2290,7 +2299,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
         createdAt: new Date().toISOString(),
       };
       updateAndBroadcast((prev) => ({ ...prev, questions: [...prev.questions, item] }));
-      await runSyncedMutations(`Soal ${item.mataPelajaran} ditambahkan`, [
+      const syncResult = await runSyncedMutations(`Soal ${item.mataPelajaran} ditambahkan`, [
         {
           opId: `op_${Date.now()}_q_add`,
           type: 'set',
@@ -2301,6 +2310,13 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           createdAt: Date.now(),
         },
       ]);
+      if (!syncResult.syncedToCloud && !syncResult.queued && syncResult.errorMessage) {
+        updateAndBroadcast((prev) => ({
+          ...prev,
+          questions: prev.questions.filter((existing) => existing.id !== item.id),
+        }));
+        throw new Error(syncResult.errorMessage);
+      }
       return item;
     },
     [runSyncedMutations, updateAndBroadcast]
@@ -2359,11 +2375,12 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
 
   const updateQuestion = useCallback(
     async (updated: Question) => {
+      const prevQuestion = stateRef.current.questions.find((q) => q.id === updated.id);
       updateAndBroadcast((prev) => ({
         ...prev,
         questions: prev.questions.map((q) => (q.id === updated.id ? updated : q)),
       }));
-      await runSyncedMutations(`Soal ${updated.mataPelajaran} diperbarui`, [
+      const syncResult = await runSyncedMutations(`Soal ${updated.mataPelajaran} diperbarui`, [
         {
           opId: `op_${Date.now()}_q_upd`,
           type: 'set',
@@ -2374,6 +2391,15 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           createdAt: Date.now(),
         },
       ]);
+      if (!syncResult.syncedToCloud && !syncResult.queued && syncResult.errorMessage) {
+        if (prevQuestion) {
+          updateAndBroadcast((prev) => ({
+            ...prev,
+            questions: prev.questions.map((q) => (q.id === updated.id ? prevQuestion : q)),
+          }));
+        }
+        throw new Error(syncResult.errorMessage);
+      }
     },
     [runSyncedMutations, updateAndBroadcast]
   );
@@ -2451,7 +2477,8 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
   // --- EXAM SCHEDULES CRUD (Snapshot-Safe + Real-Time Sync) ---
   const saveExamSchedule = useCallback(
     async (exam: ExamSchedule) => {
-      const exists = stateRef.current.exams.some((e) => e.id === exam.id);
+      const prevExam = stateRef.current.exams.find((e) => e.id === exam.id);
+      const exists = Boolean(prevExam);
       updateAndBroadcast((prev) => {
         const has = prev.exams.some((e) => e.id === exam.id);
         return {
@@ -2464,7 +2491,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
       const label = exists
         ? `Jadwal "${exam.judulUjian}" diperbarui`
         : `Jadwal "${exam.judulUjian}" diterbitkan`;
-      await runSyncedMutations(label, [
+      const syncResult = await runSyncedMutations(label, [
         {
           opId: `op_${Date.now()}_exam_save`,
           type: 'set',
@@ -2475,6 +2502,15 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           createdAt: Date.now(),
         },
       ]);
+      if (!syncResult.syncedToCloud && !syncResult.queued && syncResult.errorMessage) {
+        updateAndBroadcast((prev) => ({
+          ...prev,
+          exams: prevExam
+            ? prev.exams.map((e) => (e.id === exam.id ? prevExam : e))
+            : prev.exams.filter((e) => e.id !== exam.id),
+        }));
+        throw new Error(syncResult.errorMessage);
+      }
     },
     [runSyncedMutations, updateAndBroadcast]
   );
@@ -2573,17 +2609,27 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
         ...prev,
         results: prev.results.map((r) => (r.id === resultId ? updated : r)),
       }));
-      await runSyncedMutations(`Nilai esai ${updated.namaSiswa} (${updatedNilaiAkhir}) tersimpan`, [
-        {
-          opId: `op_${Date.now()}_res_essay`,
-          type: 'set',
-          colName: 'results',
-          docId: resultId,
-          data: updated as unknown as Record<string, unknown>,
-          label: `Koreksi esai ${updated.namaSiswa}`,
-          createdAt: Date.now(),
-        },
-      ]);
+      const syncResult = await runSyncedMutations(
+        `Nilai esai ${updated.namaSiswa} (${updatedNilaiAkhir}) tersimpan`,
+        [
+          {
+            opId: `op_${Date.now()}_res_essay`,
+            type: 'set',
+            colName: 'results',
+            docId: resultId,
+            data: updated as unknown as Record<string, unknown>,
+            label: `Koreksi esai ${updated.namaSiswa}`,
+            createdAt: Date.now(),
+          },
+        ]
+      );
+      if (!syncResult.syncedToCloud && !syncResult.queued && syncResult.errorMessage) {
+        updateAndBroadcast((prev) => ({
+          ...prev,
+          results: prev.results.map((r) => (r.id === resultId ? target : r)),
+        }));
+        throw new Error(syncResult.errorMessage);
+      }
     },
     [runSyncedMutations, updateAndBroadcast]
   );

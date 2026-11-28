@@ -648,9 +648,20 @@ export const TeacherAnalytics: React.FC<TeacherAnalyticsProps> = ({
           </div>
 
           {aiAnalyzeError && (
-            <div className="flex items-start gap-2 rounded-xl border border-amber-300/70 bg-amber-50/90 px-3.5 py-2.5 text-xs text-amber-900">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" />
-              <span>{aiAnalyzeError}</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300/70 bg-amber-50/90 px-3.5 py-2.5 text-xs text-amber-900">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" />
+                <span>{aiAnalyzeError}</span>
+              </div>
+              <button
+                type="button"
+                disabled={aiAnalyzeLoading}
+                onClick={handleRunFreeAiQuestionAnalysis}
+                className="btn-press inline-flex items-center gap-1 rounded-lg border border-amber-400/70 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100/70 disabled:opacity-50"
+              >
+                <Sparkles className="h-3 w-3 text-emerald-700" />
+                <span>Coba Lagi AI</span>
+              </button>
             </div>
           )}
 

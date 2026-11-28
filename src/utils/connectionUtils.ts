@@ -8,10 +8,37 @@ export const DEFAULT_CONNECTION_TIMEOUT_MS = 6500;
 export const MAX_AUTO_RETRY_ATTEMPTS = 3;
 export const GEMINI_FREE_MODELS = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
 
+const PREFERRED_AI_ORIGIN_SESSION_KEY = 'cbt_ai_preferred_origin';
 let preferredAiOrigin: string | null = null;
 
+function readSessionPreferredOrigin(): string | null {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      return normalizeHttpOrigin(sessionStorage.getItem(PREFERRED_AI_ORIGIN_SESSION_KEY));
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return null;
+}
+
+function setPreferredAiOrigin(origin: string | null): void {
+  preferredAiOrigin = origin;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      if (origin) {
+        sessionStorage.setItem(PREFERRED_AI_ORIGIN_SESSION_KEY, origin);
+      } else {
+        sessionStorage.removeItem(PREFERRED_AI_ORIGIN_SESSION_KEY);
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 export function resetPreferredAiOriginForTesting(): void {
-  preferredAiOrigin = null;
+  setPreferredAiOrigin(null);
 }
 
 function normalizeHttpOrigin(raw?: string | null): string | null {
@@ -36,6 +63,20 @@ function getSafeMetaEnv(key: string): string | undefined {
 function getBrowserConfiguredAiOrigin(): string | null {
   try {
     if (typeof window !== 'undefined') {
+      if (window.location?.search) {
+        const params = new URLSearchParams(window.location.search);
+        const queryOrigin = normalizeHttpOrigin(params.get('ai_api'));
+        if (queryOrigin) {
+          try {
+            if (typeof localStorage !== 'undefined') {
+              localStorage.setItem('cbt_ai_api_base', queryOrigin);
+            }
+          } catch {
+            // Ignore localStorage quota/privacy restriction
+          }
+          return queryOrigin;
+        }
+      }
       const w = window as unknown as { __CBT_AI_BASE_URL__?: string };
       const winOrigin = normalizeHttpOrigin(w.__CBT_AI_BASE_URL__);
       if (winOrigin) return winOrigin;
@@ -498,8 +539,10 @@ export function resolveAiEndpointUrls(path: string, extraOrigins: string[] = [])
 
   const sameOrigin = hasBrowserOrigin ? normalizeHttpOrigin(window.location.origin) : null;
 
-  if (preferredAiOrigin) {
-    addUrl(preferredAiOrigin);
+  const activePreferredOrigin = preferredAiOrigin || readSessionPreferredOrigin();
+  if (activePreferredOrigin) {
+    preferredAiOrigin = activePreferredOrigin;
+    addUrl(activePreferredOrigin);
   }
 
   if (sameOrigin) {
@@ -726,7 +769,7 @@ export async function fetchAiJsonWithRetry<T>(
 
       if (res.ok && !parsed.isHtmlResponse && parsed.data !== null) {
         if (targetOrigin) {
-          preferredAiOrigin = targetOrigin;
+          setPreferredAiOrigin(targetOrigin);
         }
         return {
           ok: true,
@@ -747,7 +790,7 @@ export async function fetchAiJsonWithRetry<T>(
 
       if (isMissingEndpointOrHtml) {
         if (targetOrigin && preferredAiOrigin === targetOrigin) {
-          preferredAiOrigin = null;
+          setPreferredAiOrigin(null);
         }
         if (candidateIdx + 1 < candidates.length) {
           onRetry?.(
@@ -778,7 +821,7 @@ export async function fetchAiJsonWithRetry<T>(
 
       if ((res.status === 401 || res.status === 403) && crossOrigin && candidateIdx + 1 < candidates.length) {
         if (targetOrigin && preferredAiOrigin === targetOrigin) {
-          preferredAiOrigin = null;
+          setPreferredAiOrigin(null);
         }
         candidateIdx += 1;
         sameHostRetry = 0;
@@ -819,13 +862,19 @@ export async function fetchAiJsonWithRetry<T>(
       if (timer !== null) clearTimeout(timer);
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
       lastErr = err;
+      // Do NOT allow an HTTP 404/HTML response from a skipped static candidate to mask a later network/CORS failure
+      lastStatus = 0;
+      lastData = null;
+      lastRawText = '';
+      lastWasHtml = false;
+      lastServerMsg = undefined;
 
       if (externalSignal?.aborted) {
         break;
       }
 
       if (targetOrigin && preferredAiOrigin === targetOrigin) {
-        preferredAiOrigin = null;
+        setPreferredAiOrigin(null);
       }
 
       // Immediate failover when hitting CORS/connection-refused on a candidate host

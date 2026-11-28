@@ -262,6 +262,11 @@ function runWithAbortTimeout<T>(
   });
 }
 
+function isModelNotFoundError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err || '')).toUpperCase();
+  return msg.includes('NOT_FOUND') || msg.includes('404') || msg.includes('MODEL_NOT_FOUND');
+}
+
 function isRetryableGeminiError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err || '')).toUpperCase();
   return (
@@ -406,11 +411,21 @@ async function executeGeminiWithResilience(ai: GoogleGenAI, opts: ResilienceCall
         return { response, modelUsed: plan.model };
       } catch (err) {
         lastErr = err;
+        const errText = err instanceof Error ? err.message : String(err);
+        const upperErr = errText.toUpperCase();
+
+        if (isModelNotFoundError(err)) {
+          modelBackoffUntilMs[plan.model] = Date.now() + 5 * 60_000;
+          if (hasNextModel) {
+            console.info(`[Gemini] ${plan.model} tidak tersedia sementara, beralih ke model cadangan.`);
+            break;
+          }
+          throw err;
+        }
+
         if (!isRetryableGeminiError(err)) {
           throw err;
         }
-        const errText = err instanceof Error ? err.message : String(err);
-        const upperErr = errText.toUpperCase();
         const isQuotaExhausted =
           upperErr.includes('RESOURCE_EXHAUSTED') || upperErr.includes('429');
 
@@ -517,7 +532,7 @@ try {
   if (fs.existsSync(srcDir)) {
     fs.watch(srcDir, { recursive: true }, (_ev, file) => scheduleVersionCheck(file));
   }
-  for (const singleFile of ['index.html', 'server.ts', 'vite.config.ts']) {
+  for (const singleFile of ['index.html', 'server.ts', 'vite.config.ts', 'buildHash.ts']) {
     const full = path.resolve(__dirname, singleFile);
     if (fs.existsSync(full)) {
       fs.watch(full, () => scheduleVersionCheck(singleFile));
@@ -1758,6 +1773,14 @@ app.all('/api/*', (_req, res) => {
   });
 });
 
+// Guarantee unknown /api/* requests always receive JSON 404 instead of falling through to Vite SPA HTML
+app.all('/api/*', (req, res) => {
+  res.status(404).json({
+    error: `Endpoint API tidak ditemukan: ${req.method} ${req.path}`,
+    code: 'API_ROUTE_NOT_FOUND',
+  });
+});
+
 // Always return clean JSON errors (never HTML) for /api/* middleware failures like 413 Payload Too Large
 app.use('/api', (err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
   if (res.headersSent) {
@@ -1889,6 +1912,11 @@ export function injectQuery(url, queryToInject) {
         }
         res.setHeader('Cache-Control', 'no-cache, must-revalidate, max-age=0');
         res.sendFile(path.join(distPath, 'index.html'));
+      });
+    } else {
+      console.error(`[Server] Peringatan: direktori produksi "${distPath}" tidak ditemukan. Jalankan "npm run build" terlebih dahulu.`);
+      app.get('*', (_req, res) => {
+        res.status(503).send('Aplikasi belum dibuild untuk produksi. Jalankan npm run build.');
       });
     }
   }
