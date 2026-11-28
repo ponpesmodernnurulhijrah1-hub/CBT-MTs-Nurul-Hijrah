@@ -9,20 +9,51 @@ import {
   SCHEMA_VERSION,
   computeDeterministicSourceHash,
   readSourceAppVersion,
-} from './buildHash';
+} from './buildHash.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function buildPublicAiOrigins(): string[] {
+  const origins: string[] = [];
+  const addOrigin = (raw?: string) => {
+    const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+    if (!trimmed || !/^https?:\/\//i.test(trimmed)) return;
+    try {
+      const parsed = new URL(trimmed);
+      if (!origins.includes(parsed.origin)) {
+        origins.push(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed URLs
+    }
+  };
+
+  addOrigin(process.env.VITE_API_BASE_URL);
+  const appUrl = String(process.env.APP_URL || '').trim();
+  if (appUrl && /^https?:\/\//i.test(appUrl)) {
+    // When running in AI Studio dev preview (`ais-dev-`), prefer the shared public URL (`ais-pre-`)
+    // for external static hosts before falling back to APP_URL.
+    if (appUrl.includes('://ais-dev-')) {
+      addOrigin(appUrl.replace('://ais-dev-', '://ais-pre-'));
+    }
+    addOrigin(appUrl);
+  }
+  return origins;
+}
+
 export default defineConfig(() => {
   const appVersion = readSourceAppVersion(__dirname);
   const buildHash = computeDeterministicSourceHash(__dirname, appVersion);
+  const publicAiOrigins = buildPublicAiOrigins();
   process.env.VITE_APP_BUILD_HASH = buildHash;
 
   return {
     define: {
       __APP_BUILD_HASH__: JSON.stringify(buildHash),
       'import.meta.env.VITE_APP_BUILD_HASH': JSON.stringify(buildHash),
+      'import.meta.env.VITE_API_BASE_URL': JSON.stringify(process.env.VITE_API_BASE_URL || ''),
+      __PUBLIC_AI_ORIGINS__: JSON.stringify(publicAiOrigins),
     },
     plugins: [
       react(),

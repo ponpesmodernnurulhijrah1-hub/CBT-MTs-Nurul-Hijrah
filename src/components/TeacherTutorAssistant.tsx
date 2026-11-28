@@ -7,7 +7,7 @@ import {
   ArrowRight,
   Sparkles,
 } from 'lucide-react';
-import { safeParseResponseJson } from '../utils/aiQuestionUtils';
+import { askTeacherTutorWithGemini } from '../utils/connectionUtils';
 
 export type TeacherTab = 'analitik' | 'bank-soal' | 'import' | 'jadwal' | 'monitoring' | 'hasil';
 
@@ -119,21 +119,20 @@ export const TeacherTutorAssistant: React.FC<TeacherTutorAssistantProps> = ({
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    const timeoutId = window.setTimeout(() => controller.abort(), 25_000);
 
     try {
-      const res = await fetch('/api/gemini/tutor', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: questionText, history: nextHistory }),
-        signal: controller.signal,
-      });
-      const { data } = await safeParseResponseJson<{ reply?: string; error?: string }>(res);
-      const replyText = data?.reply;
-      if (res.ok && replyText) {
+      const result = await askTeacherTutorWithGemini(
+        { message: questionText, history: nextHistory },
+        { signal: controller.signal, timeoutMs: 25_000 }
+      );
+      const replyText = result.data?.reply;
+      if (result.ok && replyText) {
         setMessages((prev) => [...prev, { role: 'model', text: replyText }]);
-      } else if (data?.error) {
-        setMessages((prev) => [...prev, { role: 'model', text: data.error! }]);
+      } else if (result.errorMessage || result.data?.error) {
+        setMessages((prev) => [
+          ...prev,
+          { role: 'model', text: result.errorMessage || result.data?.error || '' },
+        ]);
       } else if (localFallback) {
         setMessages((prev) => [...prev, { role: 'model', text: localFallback }]);
       } else {
@@ -156,7 +155,9 @@ export const TeacherTutorAssistant: React.FC<TeacherTutorAssistantProps> = ({
         },
       ]);
     } finally {
-      window.clearTimeout(timeoutId);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setLoading(false);
     }
   };

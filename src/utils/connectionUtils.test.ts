@@ -9,6 +9,8 @@ import {
   extractQuestionsWithGemini,
   fetchAiJsonWithRetry,
   formatAiConnectionError,
+  resetPreferredAiOriginForTesting,
+  resolveAiEndpointUrls,
   retryLazyImport,
   withTimeout,
 } from './connectionUtils';
@@ -235,4 +237,71 @@ test('checkGeminiEndpointStatus parses live status response cleanly', async () =
     hydrogenReady: true,
     statusCode: 200,
   });
+});
+
+test('fetchAiJsonWithRetry fails over immediately on 404 to public backend origins and remembers working origin', async () => {
+  resetPreferredAiOriginForTesting();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    location: { origin: 'https://cbt-mas-nurul-hijrah.web.app' },
+  };
+
+  try {
+    const visited: Array<{ url: string; credentials?: RequestCredentials }> = [];
+    const mockFetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(url);
+      visited.push({ url: u, credentials: init?.credentials });
+      if (u.startsWith('https://cbt-mas-nurul-hijrah.web.app')) {
+        return new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/plain' } });
+      }
+      return new Response(
+        JSON.stringify({ questions: [{ tipe: 'PG', pertanyaanHtml: '<p>2+2?</p>', opsi: ['3', '4'], kunciJawaban: ['B'] }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const first = await fetchAiJsonWithRetry<{ questions: unknown[] }>({
+      url: '/api/gemini/parse-questions',
+      init: { method: 'POST', body: '{}' },
+      extraOrigins: ['https://ais-pre-shared.run.app'],
+      maxRetries: 1,
+      baseDelayMs: 5,
+      fetchImpl: mockFetch,
+    });
+
+    assert.equal(first.ok, true);
+    assert.equal(visited.length, 2);
+    assert.equal(visited[0].url, 'https://cbt-mas-nurul-hijrah.web.app/api/gemini/parse-questions');
+    assert.equal(visited[0].credentials, 'same-origin');
+    assert.equal(visited[1].url, 'https://ais-pre-shared.run.app/api/gemini/parse-questions');
+    assert.equal(visited[1].credentials, 'omit');
+
+    // Subsequent call prioritizes the proven working origin without wasting a 404 round-trip
+    const secondVisited: string[] = [];
+    const second = await fetchAiJsonWithRetry<{ questions: unknown[] }>({
+      url: '/api/gemini/generate-questions',
+      init: { method: 'POST', body: '{}' },
+      fetchImpl: (async (url: RequestInfo | URL) => {
+        secondVisited.push(String(url));
+        return new Response(JSON.stringify({ questions: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch,
+    });
+    assert.equal(second.ok, true);
+    assert.equal(secondVisited[0], 'https://ais-pre-shared.run.app/api/gemini/generate-questions');
+
+    const urls = resolveAiEndpointUrls('/api/gemini/status', ['https://custom-api.example.com/']);
+    assert.equal(urls[0], 'https://ais-pre-shared.run.app/api/gemini/status');
+    assert.ok(urls.includes('https://cbt-mas-nurul-hijrah.web.app/api/gemini/status'));
+    assert.ok(urls.includes('https://custom-api.example.com/api/gemini/status'));
+  } finally {
+    resetPreferredAiOriginForTesting();
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
 });

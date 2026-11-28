@@ -117,12 +117,19 @@ export interface RateLimitResult {
 export class SlidingWindowRateLimiter {
   private readonly buckets = new Map<string, number[]>();
   private opsSincePrune = 0;
+  private readonly maxRequests: number;
+  private readonly windowMs: number;
+  private readonly maxBuckets: number;
 
   constructor(
-    private readonly maxRequests: number,
-    private readonly windowMs: number,
-    private readonly maxBuckets = 2000
-  ) {}
+    maxRequests: number,
+    windowMs: number,
+    maxBuckets = 2000
+  ) {
+    this.maxRequests = maxRequests;
+    this.windowMs = windowMs;
+    this.maxBuckets = maxBuckets;
+  }
 
   consume(key: string, nowMs: number = Date.now()): RateLimitResult {
     this.opsSincePrune += 1;
@@ -201,11 +208,19 @@ export class AsyncSemaphore {
     timer: ReturnType<typeof setTimeout> | null;
   }> = [];
 
+  private readonly maxConcurrent: number;
+  private readonly maxQueueSize: number;
+  private readonly maxWaitMs: number;
+
   constructor(
-    private readonly maxConcurrent: number,
-    private readonly maxQueueSize: number = 40,
-    private readonly maxWaitMs: number = 15_000
-  ) {}
+    maxConcurrent: number,
+    maxQueueSize: number = 40,
+    maxWaitMs: number = 15_000
+  ) {
+    this.maxConcurrent = maxConcurrent;
+    this.maxQueueSize = maxQueueSize;
+    this.maxWaitMs = maxWaitMs;
+  }
 
   acquire(): Promise<() => void> {
     if (this.active < this.maxConcurrent) {

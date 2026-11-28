@@ -1,10 +1,54 @@
 import type { ParsedQuestionDraft } from './questionParser';
 
+declare const __PUBLIC_AI_ORIGINS__: string[] | undefined;
+
 export type ConnectionPhase = 'connecting' | 'connected' | 'retrying' | 'offline' | 'error';
 
 export const DEFAULT_CONNECTION_TIMEOUT_MS = 6500;
 export const MAX_AUTO_RETRY_ATTEMPTS = 3;
 export const GEMINI_FREE_MODELS = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
+
+let preferredAiOrigin: string | null = null;
+
+export function resetPreferredAiOriginForTesting(): void {
+  preferredAiOrigin = null;
+}
+
+function normalizeHttpOrigin(raw?: string | null): string | null {
+  const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return null;
+  }
+}
+
+function getSafeMetaEnv(key: string): string | undefined {
+  try {
+    const env = (import.meta as { env?: Record<string, string | undefined> }).env;
+    return env?.[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function getBrowserConfiguredAiOrigin(): string | null {
+  try {
+    if (typeof window !== 'undefined') {
+      const w = window as unknown as { __CBT_AI_BASE_URL__?: string };
+      const winOrigin = normalizeHttpOrigin(w.__CBT_AI_BASE_URL__);
+      if (winOrigin) return winOrigin;
+    }
+    if (typeof localStorage !== 'undefined') {
+      const stored = normalizeHttpOrigin(localStorage.getItem('cbt_ai_api_base'));
+      if (stored) return stored;
+    }
+  } catch {
+    // Ignore storage/window access restrictions
+  }
+  return null;
+}
 
 export class ConnectionTimeoutError extends Error {
   constructor(message = 'Waktu koneksi ke server habis.') {
@@ -433,25 +477,73 @@ export function detectQuestionSourceFormat(input: {
 }
 
 /**
- * Resolves ordered same-origin / relative endpoint URLs so relative `/api/...` paths
- * never fail due to `<base>` tags, nested paths, or Service Worker cache interference.
+ * Resolves ordered AI endpoint URLs starting with any proven working origin or current same-origin,
+ * then falling back automatically to configured public backend URLs (`VITE_API_BASE_URL`, shared
+ * Cloud Run `ais-pre-...` origin, `APP_URL`) so AI works across all hosts, PWAs, and domains.
  */
-export function resolveAiEndpointUrls(path: string): string[] {
+export function resolveAiEndpointUrls(path: string, extraOrigins: string[] = []): string[] {
   const cleanPath = path.startsWith('/') ? path : `/${path}`;
   const urls: string[] = [];
+  const addUrl = (originOrEmpty: string) => {
+    const full = originOrEmpty ? `${originOrEmpty}${cleanPath}` : cleanPath;
+    if (!urls.includes(full)) {
+      urls.push(full);
+    }
+  };
 
-  if (typeof window !== 'undefined' && window.location?.origin && /^https?:/i.test(window.location.origin)) {
-    urls.push(`${window.location.origin}${cleanPath}`);
+  const hasBrowserOrigin =
+    typeof window !== 'undefined' &&
+    Boolean(window.location?.origin) &&
+    /^https?:/i.test(window.location.origin);
+
+  const sameOrigin = hasBrowserOrigin ? normalizeHttpOrigin(window.location.origin) : null;
+
+  if (preferredAiOrigin) {
+    addUrl(preferredAiOrigin);
   }
-  if (!urls.includes(cleanPath)) {
-    urls.push(cleanPath);
+
+  if (sameOrigin) {
+    addUrl(sameOrigin);
+  } else {
+    addUrl('');
   }
+
+  const runtimeOrigin = getBrowserConfiguredAiOrigin();
+  if (runtimeOrigin) addUrl(runtimeOrigin);
+
+  for (const extra of extraOrigins) {
+    const norm = normalizeHttpOrigin(extra);
+    if (norm) addUrl(norm);
+  }
+
+  const envApiBase = normalizeHttpOrigin(getSafeMetaEnv('VITE_API_BASE_URL'));
+  if (envApiBase) addUrl(envApiBase);
+
+  if (sameOrigin && sameOrigin.includes('://ais-dev-')) {
+    addUrl(sameOrigin.replace('://ais-dev-', '://ais-pre-'));
+  }
+
+  if (typeof __PUBLIC_AI_ORIGINS__ !== 'undefined' && Array.isArray(__PUBLIC_AI_ORIGINS__)) {
+    for (const origin of __PUBLIC_AI_ORIGINS__) {
+      const norm = normalizeHttpOrigin(origin);
+      if (norm) addUrl(norm);
+    }
+  }
+
   return urls;
 }
 
 function appendCacheBust(url: string): string {
   const sep = url.includes('?') ? '&' : '?';
   return `${url}${sep}_cb=${Date.now()}`;
+}
+
+function isCrossOriginRequest(targetUrl: string): boolean {
+  if (typeof window === 'undefined' || !window.location?.origin) return false;
+  if (!/^https?:\/\//i.test(targetUrl)) return false;
+  const targetOrigin = normalizeHttpOrigin(targetUrl);
+  const currentOrigin = normalizeHttpOrigin(window.location.origin);
+  return Boolean(targetOrigin && currentOrigin && targetOrigin !== currentOrigin);
 }
 
 export async function safeParseResponseJson<T>(
@@ -540,6 +632,7 @@ export interface RetryAiFetchOptions {
   maxRetries?: number;
   baseDelayMs?: number;
   fetchImpl?: typeof fetch;
+  extraOrigins?: string[];
   onRetry?: (attempt: number, reason: string) => void;
 }
 
@@ -555,9 +648,10 @@ export interface RetryAiFetchResult<T> {
 }
 
 /**
- * Executes a JSON request against the server's Free-Tier Google Gemini endpoints with
- * same-origin credentials, no-store caching, HTML-fallback detection, candidate URL
- * fallback, bounded timeouts, and exponential-backoff retries.
+ * Executes a JSON request against Free-Tier Google Gemini endpoints with automatic
+ * multi-origin endpoint discovery (`window.location.origin`, `VITE_API_BASE_URL`, shared
+ * Cloud Run backend), cross-origin CORS support, HTML-fallback detection, bounded timeouts,
+ * and exponential-backoff retries.
  */
 export async function fetchAiJsonWithRetry<T>(
   opts: RetryAiFetchOptions
@@ -569,20 +663,40 @@ export async function fetchAiJsonWithRetry<T>(
     maxRetries = 2,
     baseDelayMs = 650,
     fetchImpl = fetch,
+    extraOrigins = [],
     onRetry,
   } = opts;
 
-  const candidates = resolveAiEndpointUrls(url);
+  const candidates = resolveAiEndpointUrls(url, extraOrigins);
   let lastStatus = 0;
   let lastData: T | null = null;
   let lastRawText = '';
   let lastErr: unknown = null;
   let lastWasHtml = false;
+  let lastServerMsg: string | undefined;
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const baseTarget = candidates[attempt % candidates.length] || url;
-    const targetUrl = attempt > 0 ? appendCacheBust(baseTarget) : baseTarget;
+  let candidateIdx = 0;
+  let sameHostRetry = 0;
+  let totalAttempts = 0;
+  const maxTotalAttempts = candidates.length + Math.max(0, maxRetries) * Math.min(candidates.length, 2) + 2;
+
+  while (candidateIdx < candidates.length && totalAttempts < maxTotalAttempts) {
+    totalAttempts += 1;
+    const baseTarget = candidates[candidateIdx] || url;
+    const targetOrigin = normalizeHttpOrigin(baseTarget);
+    const targetUrl = sameHostRetry > 0 ? appendCacheBust(baseTarget) : baseTarget;
+    const crossOrigin = isCrossOriginRequest(targetUrl);
+
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const externalSignal = init.signal;
+    const onExternalAbort = () => controller?.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller?.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
 
     try {
@@ -591,21 +705,29 @@ export async function fetchAiJsonWithRetry<T>(
         ...((init.headers as Record<string, string> | undefined) || {}),
       };
       const res = await fetchImpl(targetUrl, {
-        credentials: 'same-origin',
         cache: 'no-store',
         ...init,
+        credentials: crossOrigin ? 'omit' : init.credentials ?? 'same-origin',
         headers: mergedHeaders,
         signal: controller ? controller.signal : init.signal,
       });
       if (timer !== null) clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
 
       lastStatus = res.status;
       const parsed = await safeParseResponseJson<T & { error?: string }>(res);
       lastData = parsed.data;
       lastRawText = parsed.rawText;
       lastWasHtml = parsed.isHtmlResponse;
+      lastServerMsg =
+        parsed.data && typeof parsed.data === 'object' && typeof parsed.data.error === 'string'
+          ? parsed.data.error
+          : undefined;
 
       if (res.ok && !parsed.isHtmlResponse && parsed.data !== null) {
+        if (targetOrigin) {
+          preferredAiOrigin = targetOrigin;
+        }
         return {
           ok: true,
           status: res.status,
@@ -617,28 +739,52 @@ export async function fetchAiJsonWithRetry<T>(
         };
       }
 
-      if (parsed.isHtmlResponse) {
-        if (attempt < maxRetries) {
-          onRetry?.(attempt + 1, 'cache/proxy HTML');
-          await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt)));
+      const isMissingEndpointOrHtml =
+        res.status === 404 ||
+        res.status === 405 ||
+        res.status === 501 ||
+        parsed.isHtmlResponse;
+
+      if (isMissingEndpointOrHtml) {
+        if (targetOrigin && preferredAiOrigin === targetOrigin) {
+          preferredAiOrigin = null;
+        }
+        if (candidateIdx + 1 < candidates.length) {
+          onRetry?.(
+            totalAttempts,
+            parsed.isHtmlResponse ? 'beralih ke server AI utama' : `endpoint HTTP ${res.status}, beralih server`
+          );
+          candidateIdx += 1;
+          sameHostRetry = 0;
+          continue;
+        }
+        if (parsed.isHtmlResponse && sameHostRetry < maxRetries) {
+          sameHostRetry += 1;
+          onRetry?.(sameHostRetry, 'cache/proxy HTML');
+          await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, sameHostRetry - 1)));
           continue;
         }
         return {
           ok: false,
           status: res.status,
-          data: null,
+          data: parsed.data,
           rawText: parsed.rawText,
-          errorMessage: formatAiConnectionError(null, res.status, undefined, true),
-          wasTimeoutOrNetwork: true,
+          errorMessage: formatAiConnectionError(null, res.status, lastServerMsg, parsed.isHtmlResponse),
+          wasTimeoutOrNetwork: parsed.isHtmlResponse,
           wasPayloadTooLarge: res.status === 413,
-          wasHtmlFallback: true,
+          wasHtmlFallback: parsed.isHtmlResponse,
         };
       }
 
-      const serverMsg =
-        parsed.data && typeof parsed.data === 'object' && typeof parsed.data.error === 'string'
-          ? parsed.data.error
-          : undefined;
+      if ((res.status === 401 || res.status === 403) && crossOrigin && candidateIdx + 1 < candidates.length) {
+        if (targetOrigin && preferredAiOrigin === targetOrigin) {
+          preferredAiOrigin = null;
+        }
+        candidateIdx += 1;
+        sameHostRetry = 0;
+        continue;
+      }
+
       const retryableStatus =
         res.status === 429 ||
         res.status === 500 ||
@@ -646,9 +792,16 @@ export async function fetchAiJsonWithRetry<T>(
         res.status === 503 ||
         res.status === 504;
 
-      if (retryableStatus && attempt < maxRetries) {
-        onRetry?.(attempt + 1, `HTTP ${res.status}`);
-        await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt)));
+      if (retryableStatus && sameHostRetry < maxRetries) {
+        sameHostRetry += 1;
+        onRetry?.(sameHostRetry, `HTTP ${res.status}`);
+        await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, sameHostRetry - 1)));
+        continue;
+      }
+
+      if (retryableStatus && candidateIdx + 1 < candidates.length) {
+        candidateIdx += 1;
+        sameHostRetry = 0;
         continue;
       }
 
@@ -657,20 +810,46 @@ export async function fetchAiJsonWithRetry<T>(
         status: res.status,
         data: parsed.data,
         rawText: parsed.rawText,
-        errorMessage: formatAiConnectionError(null, res.status, serverMsg, false),
+        errorMessage: formatAiConnectionError(null, res.status, lastServerMsg, false),
         wasTimeoutOrNetwork: res.status === 502 || res.status === 503 || res.status === 504,
         wasPayloadTooLarge: res.status === 413,
         wasHtmlFallback: false,
       };
     } catch (err) {
       if (timer !== null) clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
       lastErr = err;
-      if (attempt < maxRetries) {
-        const reason = isAbortOrTimeoutError(err) ? 'timeout' : 'jaringan';
-        onRetry?.(attempt + 1, reason);
-        await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt)));
+
+      if (externalSignal?.aborted) {
+        break;
+      }
+
+      if (targetOrigin && preferredAiOrigin === targetOrigin) {
+        preferredAiOrigin = null;
+      }
+
+      // Immediate failover when hitting CORS/connection-refused on a candidate host
+      if (!isAbortOrTimeoutError(err) && candidateIdx + 1 < candidates.length) {
+        onRetry?.(totalAttempts, 'beralih server AI cadangan');
+        candidateIdx += 1;
+        sameHostRetry = 0;
         continue;
       }
+
+      if (sameHostRetry < maxRetries) {
+        sameHostRetry += 1;
+        const reason = isAbortOrTimeoutError(err) ? 'timeout' : 'jaringan';
+        onRetry?.(sameHostRetry, reason);
+        await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, sameHostRetry - 1)));
+        continue;
+      }
+
+      if (candidateIdx + 1 < candidates.length) {
+        candidateIdx += 1;
+        sameHostRetry = 0;
+        continue;
+      }
+      break;
     }
   }
 
@@ -679,7 +858,7 @@ export async function fetchAiJsonWithRetry<T>(
     status: lastStatus,
     data: lastData,
     rawText: lastRawText,
-    errorMessage: formatAiConnectionError(lastErr, lastStatus || undefined, undefined, lastWasHtml),
+    errorMessage: formatAiConnectionError(lastErr, lastStatus || undefined, lastServerMsg, lastWasHtml),
     wasTimeoutOrNetwork: true,
     wasPayloadTooLarge: lastStatus === 413,
     wasHtmlFallback: lastWasHtml,
@@ -909,5 +1088,63 @@ export function suggestEssayScoreWithGemini(
     baseDelayMs: options?.baseDelayMs ?? 600,
     fetchImpl: options?.fetchImpl,
     onRetry: options?.onRetry,
+  });
+}
+
+export function askTeacherTutorWithGemini(
+  params: {
+    message: string;
+    history: Array<{ role: 'user' | 'model'; text: string }>;
+  },
+  options?: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    fetchImpl?: typeof fetch;
+  }
+) {
+  return fetchAiJsonWithRetry<{ reply?: string; error?: string }>({
+    url: '/api/gemini/tutor',
+    init: {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+      signal: options?.signal,
+    },
+    timeoutMs: options?.timeoutMs ?? 25_000,
+    maxRetries: 1,
+    baseDelayMs: 500,
+    fetchImpl: options?.fetchImpl,
+  });
+}
+
+export function sendPetAssistantWithGemini<TAction = unknown>(
+  params: {
+    message: string;
+    history: Array<{ role: 'user' | 'model'; text: string }>;
+    petType: string;
+    appContext: unknown;
+  },
+  options?: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    fetchImpl?: typeof fetch;
+  }
+) {
+  return fetchAiJsonWithRetry<{
+    reply?: string;
+    actions?: TAction[];
+    error?: string;
+  }>({
+    url: '/api/gemini/pet-assistant',
+    init: {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+      signal: options?.signal,
+    },
+    timeoutMs: options?.timeoutMs ?? 25_000,
+    maxRetries: 1,
+    baseDelayMs: 500,
+    fetchImpl: options?.fetchImpl,
   });
 }

@@ -6,7 +6,7 @@ import {
   safeParseResponseJson as parseJsonResponse,
   type RetryAiFetchOptions,
   type RetryAiFetchResult,
-} from './connectionUtils';
+} from './connectionUtils.ts';
 
 export interface TokenizedImagesResult {
   cleanedHtml: string;

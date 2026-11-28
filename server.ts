@@ -46,9 +46,26 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '25mb' }));
+
+// Allow cross-origin requests to public /api/* & /version.json so everyone can use AI features
+// even when accessing the frontend via Shared App, Firebase Hosting, PWA, or custom domains.
+app.use(['/api', '/version.json'], (req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Accept, Cache-Control, X-Requested-With'
+  );
+  res.setHeader('Access-Control-Max-Age', '86400');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
 
 let cachedGeminiKey: string | null = null;
 let cachedGeminiClient: GoogleGenAI | null = null;
@@ -1732,6 +1749,13 @@ Pastikan opsi bersih tanpa huruf A./B./C., kunciJawaban akurat, dan sertakan pem
     const { status, message } = formatGeminiErrorMessage(err);
     res.status(status).json({ error: message });
   }
+});
+
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({
+    error: 'Endpoint API tidak ditemukan di server.',
+    code: 'API_NOT_FOUND',
+  });
 });
 
 // Always return clean JSON errors (never HTML) for /api/* middleware failures like 413 Payload Too Large

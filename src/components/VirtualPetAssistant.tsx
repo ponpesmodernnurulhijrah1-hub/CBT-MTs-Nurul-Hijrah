@@ -31,7 +31,7 @@ import {
   type PetMood,
   type ProctorAlertKind,
 } from '../utils/virtualPetUtils';
-import { formatClientFetchError, safeParseResponseJson } from '../utils/aiQuestionUtils';
+import { sendPetAssistantWithGemini } from '../utils/connectionUtils';
 import { playProctorNotificationChime } from '../utils/alarmAudio';
 import { PetCharacterSvg } from './PetCharacterSvg';
 
@@ -592,33 +592,27 @@ export const VirtualPetAssistant: React.FC<VirtualPetAssistantProps> = ({
     chatAbortRef.current?.abort();
     const controller = new AbortController();
     chatAbortRef.current = controller;
-    const timeoutId = window.setTimeout(() => controller.abort(), 25_000);
 
     try {
-      const res = await fetch('/api/gemini/pet-assistant', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
+      const result = await sendPetAssistantWithGemini<PetClientAction>(
+        {
           message: clean,
           history: nextHistory.slice(-8).map((m) => ({ role: m.role, text: m.text })),
           petType: petId,
           appContext,
-        }),
-      });
+        },
+        { signal: controller.signal, timeoutMs: 25_000 }
+      );
 
-      const { data } = await safeParseResponseJson<{
-        reply?: string;
-        actions?: PetClientAction[];
-        error?: string;
-      }>(res);
-
-      if (!res.ok || !data) {
+      const data = result.data;
+      if (!result.ok || !data) {
         setMessages((prev) => [
           ...prev,
           {
             role: 'model',
-            text: formatClientFetchError(null, res.status, data?.error),
+            text:
+              result.errorMessage ||
+              'Koneksi ke server AI sedang terputus. Periksa jaringan lalu coba kirim ulang.',
           },
         ]);
         return;
@@ -658,7 +652,6 @@ export const VirtualPetAssistant: React.FC<VirtualPetAssistantProps> = ({
         },
       ]);
     } finally {
-      window.clearTimeout(timeoutId);
       if (chatAbortRef.current === controller) {
         chatAbortRef.current = null;
       }
