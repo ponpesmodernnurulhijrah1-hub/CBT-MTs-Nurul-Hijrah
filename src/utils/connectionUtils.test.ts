@@ -2,8 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ConnectionTimeoutError,
+  checkGeminiEndpointStatus,
   computeRetryDelayMs,
   deriveConnectionBannerState,
+  detectQuestionSourceFormat,
+  extractQuestionsWithGemini,
+  fetchAiJsonWithRetry,
+  formatAiConnectionError,
   retryLazyImport,
   withTimeout,
 } from './connectionUtils';
@@ -98,4 +103,136 @@ test('retryLazyImport recovers transient dynamic import failure once', async () 
   );
   assert.equal(calls, 2);
   assert.deepEqual(mod, { loaded: true });
+});
+
+test('detectQuestionSourceFormat classifies PDF, DOCX, images, spreadsheets, HTML, RTF, and hybrid payloads', () => {
+  const pdf = detectQuestionSourceFormat({
+    fileName: 'UTS-Fikih.PDF',
+    mimeType: 'application/pdf',
+    imageCount: 2,
+  });
+  assert.equal(pdf.format, 'pdf');
+  assert.equal(pdf.recommendedPipeline, 'vision');
+
+  const pdfMimeOnly = detectQuestionSourceFormat({
+    fileName: 'upload-blob',
+    mimeType: 'application/pdf',
+    content: '<p>Teks halaman 1</p>',
+    imageCount: 1,
+  });
+  assert.equal(pdfMimeOnly.format, 'pdf');
+  assert.equal(pdfMimeOnly.recommendedPipeline, 'hybrid');
+
+  const docx = detectQuestionSourceFormat({
+    fileName: 'Soal-Matematika.docx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
+  assert.equal(docx.format, 'docx');
+  assert.equal(docx.recommendedPipeline, 'text');
+
+  const img = detectQuestionSourceFormat({
+    fileName: 'foto-lks.jpeg',
+    mimeType: 'image/jpeg',
+    imageCount: 1,
+  });
+  assert.equal(img.format, 'image');
+  assert.equal(img.supportsAiVision, true);
+
+  const excel = detectQuestionSourceFormat({ fileName: 'bank_soal.xlsx' });
+  assert.equal(excel.format, 'spreadsheet');
+
+  const rtf = detectQuestionSourceFormat({ content: '{\\rtf1\\ansi 1. Soal RTF}' });
+  assert.equal(rtf.format, 'rtf');
+
+  const hybrid = detectQuestionSourceFormat({
+    content: '<p>Perhatikan teks berikut</p>',
+    imageCount: 1,
+  });
+  assert.equal(hybrid.format, 'hybrid_text_image');
+
+  assert.equal(detectQuestionSourceFormat({ fileName: 'soal.html', mimeType: 'text/html' }).format, 'html');
+  assert.equal(detectQuestionSourceFormat({ fileName: 'soal.json' }).format, 'json');
+  assert.equal(detectQuestionSourceFormat({ fileName: 'soal.md' }).format, 'markdown');
+});
+
+test('fetchAiJsonWithRetry & extractQuestionsWithGemini recover from HTML proxy fallback and send format metadata', async () => {
+  let calls = 0;
+  let capturedBody: Record<string, unknown> = {};
+  let capturedCredentials: RequestCredentials | undefined;
+
+  const mockFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    calls += 1;
+    capturedCredentials = init?.credentials;
+    if (typeof init?.body === 'string') {
+      capturedBody = JSON.parse(init.body) as Record<string, unknown>;
+    }
+    if (calls === 1) {
+      return new Response('<!doctype html><html><body>SPA Fallback</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        questions: [{ tipe: 'PG', pertanyaanHtml: '<p>1+1?</p>', opsi: ['1', '2'], kunciJawaban: ['B'] }],
+        modelUsed: 'gemini-3.1-flash-lite',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const result = await extractQuestionsWithGemini(
+    {
+      content: '',
+      images: [{ mimeType: 'image/jpeg', data: 'AAAA' }],
+      mataPelajaran: 'Matematika',
+      fileName: 'scan-ujian.pdf',
+      mimeType: 'application/pdf',
+    },
+    {
+      maxRetries: 2,
+      baseDelayMs: 5,
+      fetchImpl: mockFetch,
+    }
+  );
+
+  assert.equal(calls, 2);
+  assert.equal(capturedCredentials, 'same-origin');
+  assert.equal(capturedBody.sourceFormat, 'pdf');
+  assert.equal(result.ok, true);
+  assert.equal(result.data?.questions?.length, 1);
+
+  const htmlFailure = await fetchAiJsonWithRetry({
+    url: '/api/gemini/parse-questions',
+    init: { method: 'POST', body: '{}' },
+    maxRetries: 0,
+    fetchImpl: (async () =>
+      new Response('<html>502 Bad Gateway</html>', {
+        status: 502,
+        headers: { 'Content-Type': 'text/html' },
+      })) as typeof fetch,
+  });
+  assert.equal(htmlFailure.ok, false);
+  assert.equal(htmlFailure.wasHtmlFallback, true);
+  assert.match(htmlFailure.errorMessage || '', /HTML|502/);
+
+  const timeoutMsg = formatAiConnectionError(new ConnectionTimeoutError('timeout'));
+  assert.match(timeoutMsg, /batas waktu/i);
+});
+
+test('checkGeminiEndpointStatus parses live status response cleanly', async () => {
+  const status = await checkGeminiEndpointStatus(
+    (async () =>
+      new Response(
+        JSON.stringify({ configured: true, liteReady: true, hydrogenReady: true }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch
+  );
+  assert.deepEqual(status, {
+    reachable: true,
+    configured: true,
+    liteReady: true,
+    hydrogenReady: true,
+    statusCode: 200,
+  });
 });

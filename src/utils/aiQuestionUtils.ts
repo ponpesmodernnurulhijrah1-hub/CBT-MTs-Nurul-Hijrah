@@ -1,5 +1,12 @@
 import type { QuestionType } from '../types/cbt';
 import type { ParsedQuestionDraft } from './questionParser';
+import {
+  fetchAiJsonWithRetry,
+  formatAiConnectionError,
+  safeParseResponseJson as parseJsonResponse,
+  type RetryAiFetchOptions,
+  type RetryAiFetchResult,
+} from './connectionUtils';
 
 export interface TokenizedImagesResult {
   cleanedHtml: string;
@@ -16,11 +23,13 @@ export function tokenizeDataImages(html: string): TokenizedImagesResult {
   let counter = 0;
 
   const cleanedHtml = html.replace(
-    /<img([^>]*?)\ssrc=(["'])(data:image\/[^"']+)\2([^>]*)>/gi,
-    (_full, before: string, quote: string, dataUri: string, after: string) => {
+    /<img([^>]*?)\ssrc=(?:(["'])(data:image\/[^"']+)\2|(data:image\/[^\s>]+))([^>]*)>/gi,
+    (_full, before: string, quote: string | undefined, quotedUri: string | undefined, unquotedUri: string | undefined, after: string) => {
+      const dataUri = quotedUri || unquotedUri || '';
+      const q = quote || '"';
       const token = `__CBT_IMG_${counter++}__`;
       assets[token] = dataUri;
-      return `<img${before} src=${quote}${token}${quote}${after}>`;
+      return `<img${before} src=${q}${token}${q}${after}>`;
     }
   );
 
@@ -300,13 +309,8 @@ export function chunkArray<T>(items: T[], size: number): T[][] {
 export async function safeParseResponseJson<T>(
   res: Response
 ): Promise<{ data: T | null; rawText: string }> {
-  const rawText = await res.text();
-  if (!rawText.trim()) return { data: null, rawText };
-  try {
-    return { data: JSON.parse(rawText) as T, rawText };
-  } catch {
-    return { data: null, rawText };
-  }
+  const parsed = await parseJsonResponse<T>(res);
+  return { data: parsed.data, rawText: parsed.rawText };
 }
 
 /**
@@ -317,133 +321,20 @@ export function formatClientFetchError(
   status?: number,
   serverMessage?: string
 ): string {
-  if (serverMessage && serverMessage.trim()) return serverMessage.trim();
-  if (err instanceof DOMException && err.name === 'AbortError') {
-    return 'Proses AI melebihi batas waktu untuk bagian dokumen ini. Sistem akan otomatis membagi dokumen lebih kecil agar tetap berhasil.';
-  }
-  if (status === 413) {
-    return 'Ukuran file/gambar dalam satu pengiriman terlalu besar. Perkecil resolusi atau kirim bertahap per halaman.';
-  }
-  if (status === 429) {
-    return 'Permintaan AI gratis sedang padat sesaat. Tunggu beberapa detik lalu klik Ekstrak ulang.';
-  }
-  if (status === 502 || status === 503 || status === 504) {
-    return 'Server AI sedang sibuk sementara. Silakan klik Ekstrak ulang beberapa detik lagi.';
-  }
-  return 'Koneksi jaringan ke endpoint AI terputus sementara. Pastikan aplikasi berjalan penuh melalui server dan coba kirim ulang.';
+  return formatAiConnectionError(err, status, serverMessage);
 }
 
-export interface RetryFetchOptions {
-  url: string;
-  init: RequestInit;
-  timeoutMs?: number;
-  maxRetries?: number;
-  baseDelayMs?: number;
-  fetchImpl?: typeof fetch;
-  onRetry?: (attempt: number, reason: string) => void;
-}
-
-export interface RetryFetchResult<T> {
-  ok: boolean;
-  status: number;
-  data: T | null;
-  rawText: string;
-  errorMessage?: string;
-  wasTimeoutOrNetwork: boolean;
-  wasPayloadTooLarge: boolean;
-}
+export type RetryFetchOptions = RetryAiFetchOptions;
+export type RetryFetchResult<T> = RetryAiFetchResult<T>;
 
 /**
  * Executes a JSON fetch request with bounded timeout and automatic exponential-backoff retries
  * for transient network hiccups, timeouts, and 502/503/504/429 responses.
  */
-export async function fetchJsonWithRetry<T>(
+export function fetchJsonWithRetry<T>(
   opts: RetryFetchOptions
 ): Promise<RetryFetchResult<T>> {
-  const {
-    url,
-    init,
-    timeoutMs = 30_000,
-    maxRetries = 2,
-    baseDelayMs = 650,
-    fetchImpl = fetch,
-    onRetry,
-  } = opts;
-
-  let lastStatus = 0;
-  let lastData: T | null = null;
-  let lastRawText = '';
-  let lastErr: unknown = null;
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-
-    try {
-      const res = await fetchImpl(url, {
-        ...init,
-        signal: controller ? controller.signal : init.signal,
-      });
-      if (timer !== null) clearTimeout(timer);
-
-      lastStatus = res.status;
-      const parsed = await safeParseResponseJson<T & { error?: string }>(res);
-      lastData = parsed.data;
-      lastRawText = parsed.rawText;
-
-      if (res.ok) {
-        return {
-          ok: true,
-          status: res.status,
-          data: parsed.data,
-          rawText: parsed.rawText,
-          wasTimeoutOrNetwork: false,
-          wasPayloadTooLarge: false,
-        };
-      }
-
-      const serverMsg =
-        parsed.data && typeof parsed.data === 'object' && typeof parsed.data.error === 'string'
-          ? parsed.data.error
-          : undefined;
-      const retryableStatus = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
-
-      if (retryableStatus && attempt < maxRetries) {
-        onRetry?.(attempt + 1, `HTTP ${res.status}`);
-        await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt)));
-        continue;
-      }
-
-      return {
-        ok: false,
-        status: res.status,
-        data: parsed.data,
-        rawText: parsed.rawText,
-        errorMessage: formatClientFetchError(null, res.status, serverMsg),
-        wasTimeoutOrNetwork: res.status === 502 || res.status === 503 || res.status === 504,
-        wasPayloadTooLarge: res.status === 413,
-      };
-    } catch (err) {
-      if (timer !== null) clearTimeout(timer);
-      lastErr = err;
-      if (attempt < maxRetries) {
-        const reason = err instanceof DOMException && err.name === 'AbortError' ? 'timeout' : 'jaringan';
-        onRetry?.(attempt + 1, reason);
-        await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt)));
-        continue;
-      }
-    }
-  }
-
-  return {
-    ok: false,
-    status: lastStatus,
-    data: lastData,
-    rawText: lastRawText,
-    errorMessage: formatClientFetchError(lastErr, lastStatus || undefined),
-    wasTimeoutOrNetwork: true,
-    wasPayloadTooLarge: lastStatus === 413,
-  };
+  return fetchAiJsonWithRetry<T>(opts);
 }
 
 /**

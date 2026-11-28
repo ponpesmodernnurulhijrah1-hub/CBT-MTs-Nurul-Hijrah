@@ -28,10 +28,8 @@ import {
   analyzeQuestionBankAndResults,
   type AiDeepQuestionReview,
 } from '../utils/questionAnalysis';
-import {
-  chunkArray,
-  fetchJsonWithRetry,
-} from '../utils/aiQuestionUtils';
+import { chunkArray } from '../utils/aiQuestionUtils';
+import { analyzeQuestionsWithGemini } from '../utils/connectionUtils';
 
 interface TeacherAnalyticsProps {
   results: ExamResult[];
@@ -120,25 +118,17 @@ export const TeacherAnalytics: React.FC<TeacherAnalyticsProps> = ({
         if (batches.length > 1) {
           setAiAnalyzeProgress(`Menganalisis kelompok ${b + 1} dari ${batches.length}...`);
         }
-        const result = await fetchJsonWithRetry<{
-          reviews?: AiDeepQuestionReview[];
-          modelUsed?: string;
-          warning?: string;
-          error?: string;
-        }>({
-          url: '/api/gemini/analyze-questions',
-          init: {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              mataPelajaran: subjectLabel,
-              items: batches[b],
-            }),
+        const result = await analyzeQuestionsWithGemini<AiDeepQuestionReview>(
+          {
+            mataPelajaran: subjectLabel,
+            items: batches[b],
           },
-          timeoutMs: 32_000,
-          maxRetries: 2,
-          baseDelayMs: 700,
-        });
+          {
+            timeoutMs: 36_000,
+            maxRetries: 2,
+            baseDelayMs: 700,
+          }
+        );
 
         if (!result.ok) {
           const msg = result.errorMessage || 'Gagal menganalisis soal melalui Smart AI.';

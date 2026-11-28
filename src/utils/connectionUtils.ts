@@ -1,7 +1,10 @@
+import type { ParsedQuestionDraft } from './questionParser';
+
 export type ConnectionPhase = 'connecting' | 'connected' | 'retrying' | 'offline' | 'error';
 
 export const DEFAULT_CONNECTION_TIMEOUT_MS = 6500;
 export const MAX_AUTO_RETRY_ATTEMPTS = 3;
+export const GEMINI_FREE_MODELS = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
 
 export class ConnectionTimeoutError extends Error {
   constructor(message = 'Waktu koneksi ke server habis.') {
@@ -61,6 +64,7 @@ export async function fetchWithTimeout(
 
   try {
     return await fetch(input, {
+      credentials: 'same-origin',
       ...init,
       signal: controller.signal,
     });
@@ -189,5 +193,721 @@ export function retryLazyImport<T>(
         retryLazyImport(importer, retries - 1, delayMs).then(resolve, reject);
       }, delayMs);
     });
+  });
+}
+
+// ============================================================================
+// Automatic Question Format Detection & Free-Tier Gemini AI API Integration
+// ============================================================================
+
+export type DetectedQuestionFormat =
+  | 'pdf'
+  | 'docx'
+  | 'doc_legacy'
+  | 'image'
+  | 'spreadsheet'
+  | 'html'
+  | 'rtf'
+  | 'json'
+  | 'markdown'
+  | 'plain_text'
+  | 'hybrid_text_image'
+  | 'empty';
+
+export interface DetectedQuestionFormatInfo {
+  format: DetectedQuestionFormat;
+  label: string;
+  supportsAiVision: boolean;
+  supportsAiText: boolean;
+  recommendedPipeline: 'vision' | 'text' | 'hybrid' | 'none';
+}
+
+const IMAGE_EXTENSIONS = new Set([
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'gif',
+  'bmp',
+  'svg',
+  'avif',
+  'tiff',
+  'tif',
+  'heic',
+  'heif',
+]);
+
+const SPREADSHEET_EXTENSIONS = new Set(['xlsx', 'xls', 'ods', 'csv', 'tsv']);
+
+/**
+ * Automatically detects the source format of exam questions from file metadata
+ * (MIME type / extension) and raw text/HTML/image payloads.
+ */
+export function detectQuestionSourceFormat(input: {
+  fileName?: string | null;
+  mimeType?: string | null;
+  content?: string | null;
+  imageCount?: number;
+}): DetectedQuestionFormatInfo {
+  const fileName = String(input.fileName || '').trim();
+  const mime = String(input.mimeType || '').trim().toLowerCase();
+  const content = String(input.content || '').trim();
+  const imageCount = Math.max(0, Number(input.imageCount) || 0);
+  const ext = fileName.includes('.') ? fileName.split('.').pop()?.toLowerCase() || '' : '';
+
+  if (
+    ext === 'pdf' ||
+    mime === 'application/pdf' ||
+    mime.includes('pdf') ||
+    content.startsWith('%PDF-')
+  ) {
+    const hasText = content.replace(/<[^>]+>/g, ' ').trim().length > 0;
+    return {
+      format: 'pdf',
+      label: imageCount > 0 && hasText ? 'Dokumen PDF (Teks + Vision)' : imageCount > 0 ? 'Dokumen PDF (Vision Scan)' : 'Dokumen PDF',
+      supportsAiVision: true,
+      supportsAiText: true,
+      recommendedPipeline: imageCount > 0 && hasText ? 'hybrid' : imageCount > 0 ? 'vision' : 'text',
+    };
+  }
+
+  if (
+    ext === 'docx' ||
+    mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    mime.includes('wordprocessingml')
+  ) {
+    return {
+      format: 'docx',
+      label: 'Dokumen Word (.docx)',
+      supportsAiVision: imageCount > 0,
+      supportsAiText: true,
+      recommendedPipeline: imageCount > 0 ? 'hybrid' : 'text',
+    };
+  }
+
+  if (ext === 'doc' || mime === 'application/msword') {
+    return {
+      format: 'doc_legacy',
+      label: 'Dokumen Word Lama (.doc)',
+      supportsAiVision: false,
+      supportsAiText: true,
+      recommendedPipeline: 'text',
+    };
+  }
+
+  if (mime.startsWith('image/') || IMAGE_EXTENSIONS.has(ext)) {
+    return {
+      format: 'image',
+      label: 'Gambar / Foto Soal (AI Vision)',
+      supportsAiVision: true,
+      supportsAiText: false,
+      recommendedPipeline: 'vision',
+    };
+  }
+
+  if (
+    SPREADSHEET_EXTENSIONS.has(ext) ||
+    mime.includes('spreadsheet') ||
+    mime.includes('excel') ||
+    mime === 'text/csv' ||
+    mime === 'text/tab-separated-values'
+  ) {
+    return {
+      format: 'spreadsheet',
+      label: 'Spreadsheet Excel / CSV',
+      supportsAiVision: false,
+      supportsAiText: true,
+      recommendedPipeline: 'text',
+    };
+  }
+
+  if (ext === 'rtf' || mime === 'application/rtf' || mime === 'text/rtf' || content.startsWith('{\\rtf')) {
+    return {
+      format: 'rtf',
+      label: 'Dokumen RTF',
+      supportsAiVision: false,
+      supportsAiText: true,
+      recommendedPipeline: 'text',
+    };
+  }
+
+  if (ext === 'html' || ext === 'htm' || mime === 'text/html') {
+    return {
+      format: 'html',
+      label: /<table\b/i.test(content) ? 'Rich-Text / Tabel Word & HTML' : 'Rich-Text / HTML',
+      supportsAiVision: false,
+      supportsAiText: true,
+      recommendedPipeline: 'text',
+    };
+  }
+
+  if (ext === 'json' || ext === 'xml' || mime === 'application/json' || mime.includes('xml')) {
+    return {
+      format: 'json',
+      label: ext === 'xml' ? 'Data XML' : 'Data JSON',
+      supportsAiVision: false,
+      supportsAiText: true,
+      recommendedPipeline: 'text',
+    };
+  }
+
+  if (ext === 'md' || mime === 'text/markdown') {
+    return {
+      format: 'markdown',
+      label: 'Teks Markdown',
+      supportsAiVision: false,
+      supportsAiText: true,
+      recommendedPipeline: 'text',
+    };
+  }
+
+  const hasTextContent = content.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/gi, ' ').trim().length > 0 || /<img\b|<table\b|<svg\b/i.test(content);
+
+  if (imageCount > 0 && hasTextContent) {
+    return {
+      format: 'hybrid_text_image',
+      label: 'Dokumen Campuran (Teks + Gambar)',
+      supportsAiVision: true,
+      supportsAiText: true,
+      recommendedPipeline: 'hybrid',
+    };
+  }
+
+  if (imageCount > 0) {
+    return {
+      format: 'image',
+      label: 'Gambar / Halaman Scan (AI Vision)',
+      supportsAiVision: true,
+      supportsAiText: false,
+      recommendedPipeline: 'vision',
+    };
+  }
+
+  if (!hasTextContent) {
+    return {
+      format: 'empty',
+      label: 'Belum Ada Konten',
+      supportsAiVision: false,
+      supportsAiText: false,
+      recommendedPipeline: 'none',
+    };
+  }
+
+  if (/<(?:html|body|table|tbody|tr|td|ol|ul|li|p|div|img)\b/i.test(content)) {
+    return {
+      format: 'html',
+      label: /<table\b/i.test(content) ? 'Rich-Text / Tabel Word & HTML' : 'Rich-Text / HTML',
+      supportsAiVision: false,
+      supportsAiText: true,
+      recommendedPipeline: 'text',
+    };
+  }
+
+  if (/^\s*[\[{]/.test(content) && /[\]}]\s*$/.test(content)) {
+    return {
+      format: 'json',
+      label: 'Data JSON',
+      supportsAiVision: false,
+      supportsAiText: true,
+      recommendedPipeline: 'text',
+    };
+  }
+
+  if (/^#{1,6}\s+|^\*\*|\n\|.+\|/m.test(content)) {
+    return {
+      format: 'markdown',
+      label: 'Teks Markdown',
+      supportsAiVision: false,
+      supportsAiText: true,
+      recommendedPipeline: 'text',
+    };
+  }
+
+  return {
+    format: 'plain_text',
+    label: 'Teks Polos / Salinan Soal',
+    supportsAiVision: false,
+    supportsAiText: true,
+    recommendedPipeline: 'text',
+  };
+}
+
+/**
+ * Resolves ordered same-origin / relative endpoint URLs so relative `/api/...` paths
+ * never fail due to `<base>` tags, nested paths, or Service Worker cache interference.
+ */
+export function resolveAiEndpointUrls(path: string): string[] {
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  const urls: string[] = [];
+
+  if (typeof window !== 'undefined' && window.location?.origin && /^https?:/i.test(window.location.origin)) {
+    urls.push(`${window.location.origin}${cleanPath}`);
+  }
+  if (!urls.includes(cleanPath)) {
+    urls.push(cleanPath);
+  }
+  return urls;
+}
+
+function appendCacheBust(url: string): string {
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}_cb=${Date.now()}`;
+}
+
+export async function safeParseResponseJson<T>(
+  res: Response
+): Promise<{ data: T | null; rawText: string; isHtmlResponse: boolean }> {
+  const contentType = (res.headers?.get('content-type') || '').toLowerCase();
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+  const looksLikeHtml =
+    contentType.includes('text/html') ||
+    /^<!doctype\s+html/i.test(trimmed) ||
+    /^<html[\s>]/i.test(trimmed);
+
+  if (!trimmed) {
+    return { data: null, rawText, isHtmlResponse: looksLikeHtml };
+  }
+  try {
+    return { data: JSON.parse(rawText) as T, rawText, isHtmlResponse: false };
+  } catch {
+    return { data: null, rawText, isHtmlResponse: looksLikeHtml };
+  }
+}
+
+export function isAbortOrTimeoutError(err: unknown): boolean {
+  if (err instanceof ConnectionTimeoutError) return true;
+  if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+    return true;
+  }
+  if (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Formats AI HTTP/network/timeout failures into clear, actionable Indonesian messages
+ * without masking real HTTP status codes or upstream errors.
+ */
+export function formatAiConnectionError(
+  err: unknown,
+  status?: number,
+  serverMessage?: string,
+  wasHtmlFallback?: boolean
+): string {
+  if (serverMessage && serverMessage.trim()) return serverMessage.trim();
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'Perangkat sedang offline. Sambungkan internet terlebih dahulu lalu klik Coba Lagi Smart AI (Gratis).';
+  }
+
+  if (isAbortOrTimeoutError(err)) {
+    return 'Proses Gemini AI melebihi batas waktu untuk bagian dokumen ini. Sistem akan otomatis memperkecil ukuran bagian/gambar atau silakan klik Coba Lagi.';
+  }
+
+  if (wasHtmlFallback) {
+    return `Endpoint AI mengembalikan halaman HTML${status ? ` (HTTP ${status})` : ''} alih-alih JSON. Pastikan server Express (/api/gemini/*) aktif dan muat ulang halaman jika baru diperbarui.`;
+  }
+
+  if (status === 401 || status === 403) {
+    return `Akses ke endpoint Gemini AI ditolak (HTTP ${status}). Muat ulang halaman untuk memperbarui sesi server.`;
+  }
+  if (status === 404 || status === 405) {
+    return `Endpoint AI (/api/gemini) tidak ditemukan di server (HTTP ${status}). Pastikan server aplikasi berjalan penuh.`;
+  }
+  if (status === 413) {
+    return 'Ukuran dokumen/gambar dalam satu pengiriman terlalu besar (HTTP 413). Sistem akan mengecilkan ukuran otomatis atau kirim bertahap per halaman.';
+  }
+  if (status === 429) {
+    return 'Kuota permintaan Gemini AI gratis sedang padat sesaat (HTTP 429). Tunggu beberapa detik lalu klik Coba Lagi Smart AI.';
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return `Server Gemini AI sedang sibuk sementara (HTTP ${status}). Silakan klik Coba Lagi dalam beberapa detik.`;
+  }
+  if (status && status >= 400) {
+    return `Permintaan ke endpoint Gemini AI gagal (HTTP ${status}). Silakan klik Coba Lagi Smart AI.`;
+  }
+
+  const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
+  return `Koneksi jaringan ke endpoint Gemini AI terputus sementara${detail}. Pastikan koneksi stabil lalu klik Coba Lagi Smart AI (Gratis).`;
+}
+
+export interface RetryAiFetchOptions {
+  url: string;
+  init: RequestInit;
+  timeoutMs?: number;
+  maxRetries?: number;
+  baseDelayMs?: number;
+  fetchImpl?: typeof fetch;
+  onRetry?: (attempt: number, reason: string) => void;
+}
+
+export interface RetryAiFetchResult<T> {
+  ok: boolean;
+  status: number;
+  data: T | null;
+  rawText: string;
+  errorMessage?: string;
+  wasTimeoutOrNetwork: boolean;
+  wasPayloadTooLarge: boolean;
+  wasHtmlFallback: boolean;
+}
+
+/**
+ * Executes a JSON request against the server's Free-Tier Google Gemini endpoints with
+ * same-origin credentials, no-store caching, HTML-fallback detection, candidate URL
+ * fallback, bounded timeouts, and exponential-backoff retries.
+ */
+export async function fetchAiJsonWithRetry<T>(
+  opts: RetryAiFetchOptions
+): Promise<RetryAiFetchResult<T>> {
+  const {
+    url,
+    init,
+    timeoutMs = 36_000,
+    maxRetries = 2,
+    baseDelayMs = 650,
+    fetchImpl = fetch,
+    onRetry,
+  } = opts;
+
+  const candidates = resolveAiEndpointUrls(url);
+  let lastStatus = 0;
+  let lastData: T | null = null;
+  let lastRawText = '';
+  let lastErr: unknown = null;
+  let lastWasHtml = false;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const baseTarget = candidates[attempt % candidates.length] || url;
+    const targetUrl = attempt > 0 ? appendCacheBust(baseTarget) : baseTarget;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+    try {
+      const mergedHeaders: Record<string, string> = {
+        Accept: 'application/json',
+        ...((init.headers as Record<string, string> | undefined) || {}),
+      };
+      const res = await fetchImpl(targetUrl, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        ...init,
+        headers: mergedHeaders,
+        signal: controller ? controller.signal : init.signal,
+      });
+      if (timer !== null) clearTimeout(timer);
+
+      lastStatus = res.status;
+      const parsed = await safeParseResponseJson<T & { error?: string }>(res);
+      lastData = parsed.data;
+      lastRawText = parsed.rawText;
+      lastWasHtml = parsed.isHtmlResponse;
+
+      if (res.ok && !parsed.isHtmlResponse && parsed.data !== null) {
+        return {
+          ok: true,
+          status: res.status,
+          data: parsed.data,
+          rawText: parsed.rawText,
+          wasTimeoutOrNetwork: false,
+          wasPayloadTooLarge: false,
+          wasHtmlFallback: false,
+        };
+      }
+
+      if (parsed.isHtmlResponse) {
+        if (attempt < maxRetries) {
+          onRetry?.(attempt + 1, 'cache/proxy HTML');
+          await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt)));
+          continue;
+        }
+        return {
+          ok: false,
+          status: res.status,
+          data: null,
+          rawText: parsed.rawText,
+          errorMessage: formatAiConnectionError(null, res.status, undefined, true),
+          wasTimeoutOrNetwork: true,
+          wasPayloadTooLarge: res.status === 413,
+          wasHtmlFallback: true,
+        };
+      }
+
+      const serverMsg =
+        parsed.data && typeof parsed.data === 'object' && typeof parsed.data.error === 'string'
+          ? parsed.data.error
+          : undefined;
+      const retryableStatus =
+        res.status === 429 ||
+        res.status === 500 ||
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504;
+
+      if (retryableStatus && attempt < maxRetries) {
+        onRetry?.(attempt + 1, `HTTP ${res.status}`);
+        await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt)));
+        continue;
+      }
+
+      return {
+        ok: false,
+        status: res.status,
+        data: parsed.data,
+        rawText: parsed.rawText,
+        errorMessage: formatAiConnectionError(null, res.status, serverMsg, false),
+        wasTimeoutOrNetwork: res.status === 502 || res.status === 503 || res.status === 504,
+        wasPayloadTooLarge: res.status === 413,
+        wasHtmlFallback: false,
+      };
+    } catch (err) {
+      if (timer !== null) clearTimeout(timer);
+      lastErr = err;
+      if (attempt < maxRetries) {
+        const reason = isAbortOrTimeoutError(err) ? 'timeout' : 'jaringan';
+        onRetry?.(attempt + 1, reason);
+        await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt)));
+        continue;
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    status: lastStatus,
+    data: lastData,
+    rawText: lastRawText,
+    errorMessage: formatAiConnectionError(lastErr, lastStatus || undefined, undefined, lastWasHtml),
+    wasTimeoutOrNetwork: true,
+    wasPayloadTooLarge: lastStatus === 413,
+    wasHtmlFallback: lastWasHtml,
+  };
+}
+
+export interface GeminiEndpointStatus {
+  reachable: boolean;
+  configured: boolean;
+  liteReady: boolean;
+  hydrogenReady: boolean;
+  statusCode: number;
+}
+
+/**
+ * Checks whether the Free-Tier Google Gemini backend endpoints are reachable and configured.
+ */
+export async function checkGeminiEndpointStatus(
+  fetchImpl: typeof fetch = fetch
+): Promise<GeminiEndpointStatus> {
+  try {
+    const res = await fetchAiJsonWithRetry<{
+      configured?: boolean;
+      liteReady?: boolean;
+      hydrogenReady?: boolean;
+    }>({
+      url: '/api/gemini/status',
+      init: { method: 'GET' },
+      timeoutMs: 6_000,
+      maxRetries: 1,
+      baseDelayMs: 300,
+      fetchImpl,
+    });
+    if (!res.ok || !res.data) {
+      return {
+        reachable: false,
+        configured: false,
+        liteReady: false,
+        hydrogenReady: false,
+        statusCode: res.status,
+      };
+    }
+    return {
+      reachable: true,
+      configured: Boolean(res.data.configured),
+      liteReady: Boolean(res.data.liteReady),
+      hydrogenReady: Boolean(res.data.hydrogenReady),
+      statusCode: res.status,
+    };
+  } catch {
+    return {
+      reachable: false,
+      configured: false,
+      liteReady: false,
+      hydrogenReady: false,
+      statusCode: 0,
+    };
+  }
+}
+
+export interface GeminiExtractParams {
+  content: string;
+  images?: Array<{ mimeType: string; data: string }>;
+  mataPelajaran: string;
+  autoSolveMissingKeys?: boolean;
+  fileName?: string | null;
+  mimeType?: string | null;
+}
+
+export interface GeminiExtractResponse {
+  questions?: ParsedQuestionDraft[];
+  modelUsed?: string;
+  chunksProcessed?: number;
+  error?: string;
+  warning?: string;
+}
+
+/**
+ * Sends text/HTML/PDF/DOCX/image question payloads directly to the Free-Tier Google Gemini
+ * extraction endpoint (`/api/gemini/parse-questions`) with automatic source format metadata.
+ */
+export function extractQuestionsWithGemini(
+  params: GeminiExtractParams,
+  options?: Pick<RetryAiFetchOptions, 'timeoutMs' | 'maxRetries' | 'baseDelayMs' | 'fetchImpl' | 'onRetry'>
+): Promise<RetryAiFetchResult<GeminiExtractResponse>> {
+  const detected = detectQuestionSourceFormat({
+    fileName: params.fileName,
+    mimeType: params.mimeType,
+    content: params.content,
+    imageCount: params.images?.length ?? 0,
+  });
+
+  return fetchAiJsonWithRetry<GeminiExtractResponse>({
+    url: '/api/gemini/parse-questions',
+    init: {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content: params.content,
+        images: params.images || [],
+        mataPelajaran: params.mataPelajaran,
+        autoSolveMissingKeys: params.autoSolveMissingKeys ?? true,
+        sourceFormat: detected.format,
+      }),
+    },
+    timeoutMs: options?.timeoutMs ?? 38_000,
+    maxRetries: options?.maxRetries ?? 2,
+    baseDelayMs: options?.baseDelayMs ?? 650,
+    fetchImpl: options?.fetchImpl,
+    onRetry: options?.onRetry,
+  });
+}
+
+export interface GeminiGenerateParams {
+  topik: string;
+  mataPelajaran: string;
+  kelas: string;
+  jumlah: number;
+  tipe: string;
+  kesulitan: string;
+  sertakanTabel: boolean;
+}
+
+export function generateQuestionsWithGemini(
+  params: GeminiGenerateParams,
+  options?: Pick<RetryAiFetchOptions, 'timeoutMs' | 'maxRetries' | 'baseDelayMs' | 'fetchImpl' | 'onRetry'>
+) {
+  return fetchAiJsonWithRetry<{
+    questions?: ParsedQuestionDraft[];
+    modelUsed?: string;
+    error?: string;
+  }>({
+    url: '/api/gemini/generate-questions',
+    init: {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    },
+    timeoutMs: options?.timeoutMs ?? 38_000,
+    maxRetries: options?.maxRetries ?? 2,
+    baseDelayMs: options?.baseDelayMs ?? 700,
+    fetchImpl: options?.fetchImpl,
+    onRetry: options?.onRetry,
+  });
+}
+
+export function enhanceQuestionsWithGemini(
+  params: {
+    questions: ParsedQuestionDraft[];
+    action: 'solve_keys' | 'upgrade_hots' | 'fix_formatting';
+    mataPelajaran: string;
+  },
+  options?: Pick<RetryAiFetchOptions, 'timeoutMs' | 'maxRetries' | 'baseDelayMs' | 'fetchImpl' | 'onRetry'>
+) {
+  return fetchAiJsonWithRetry<{
+    questions?: ParsedQuestionDraft[];
+    modelUsed?: string;
+    error?: string;
+    warning?: string;
+  }>({
+    url: '/api/gemini/enhance-questions',
+    init: {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    },
+    timeoutMs: options?.timeoutMs ?? 36_000,
+    maxRetries: options?.maxRetries ?? 2,
+    baseDelayMs: options?.baseDelayMs ?? 700,
+    fetchImpl: options?.fetchImpl,
+    onRetry: options?.onRetry,
+  });
+}
+
+export function analyzeQuestionsWithGemini<TReview>(
+  params: {
+    mataPelajaran: string;
+    items: unknown[];
+  },
+  options?: Pick<RetryAiFetchOptions, 'timeoutMs' | 'maxRetries' | 'baseDelayMs' | 'fetchImpl' | 'onRetry'>
+) {
+  return fetchAiJsonWithRetry<{
+    reviews?: TReview[];
+    modelUsed?: string;
+    warning?: string;
+    error?: string;
+  }>({
+    url: '/api/gemini/analyze-questions',
+    init: {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    },
+    timeoutMs: options?.timeoutMs ?? 36_000,
+    maxRetries: options?.maxRetries ?? 2,
+    baseDelayMs: options?.baseDelayMs ?? 700,
+    fetchImpl: options?.fetchImpl,
+    onRetry: options?.onRetry,
+  });
+}
+
+export function suggestEssayScoreWithGemini(
+  params: {
+    mataPelajaran: string;
+    items: Array<{
+      questionHtml: string;
+      rubric?: string;
+      studentAnswer: string;
+      bobot?: number;
+    }>;
+  },
+  options?: Pick<RetryAiFetchOptions, 'timeoutMs' | 'maxRetries' | 'baseDelayMs' | 'fetchImpl' | 'onRetry'>
+) {
+  return fetchAiJsonWithRetry<{
+    suggestedPercent?: number;
+    reason?: string;
+    error?: string;
+  }>({
+    url: '/api/gemini/suggest-essay-score',
+    init: {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    },
+    timeoutMs: options?.timeoutMs ?? 36_000,
+    maxRetries: options?.maxRetries ?? 1,
+    baseDelayMs: options?.baseDelayMs ?? 600,
+    fetchImpl: options?.fetchImpl,
+    onRetry: options?.onRetry,
   });
 }

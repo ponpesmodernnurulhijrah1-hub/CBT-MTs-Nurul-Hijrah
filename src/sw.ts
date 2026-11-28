@@ -21,16 +21,29 @@ clientsClaim();
 cleanupOutdatedCaches();
 precacheAndRoute(self.__WB_MANIFEST || []);
 
-// Never cache dynamic backend API or live version manifests (/version.json, /api/*)
-for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const) {
-  registerRoute(
-    ({ url }) =>
-      url.origin === self.location.origin &&
-      (url.pathname.startsWith('/api/') || url.pathname === '/version.json'),
-    new NetworkOnly(),
-    method
-  );
-}
+// Bypass Service Worker interception completely for all API endpoints, version manifest, and non-GET requests
+// so browser native fetch() executes directly with full streaming, credentials, and zero Workbox interference.
+self.addEventListener('fetch', (event) => {
+  try {
+    const req = event.request;
+    if (req.method !== 'GET') return;
+    const url = new URL(req.url);
+    if (url.origin === self.location.origin && (url.pathname.startsWith('/api/') || url.pathname === '/version.json')) {
+      return;
+    }
+  } catch {
+    return;
+  }
+});
+
+// Keep explicit NetworkOnly guard for GET /api/* and /version.json
+registerRoute(
+  ({ url }) =>
+    url.origin === self.location.origin &&
+    (url.pathname.startsWith('/api/') || url.pathname === '/version.json'),
+  new NetworkOnly(),
+  'GET'
+);
 
 // Always check network first for manifest.webmanifest while keeping offline fallback for installability checks
 registerRoute(

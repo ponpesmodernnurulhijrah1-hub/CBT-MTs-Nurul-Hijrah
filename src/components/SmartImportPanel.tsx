@@ -22,7 +22,6 @@ import {
   chunkArray,
   chunkHtmlForAi,
   escapePlainTextForHtml,
-  fetchJsonWithRetry,
   formatSpreadsheetRowsToHtml,
   hasMeaningfulHtmlContent,
   restoreDataImages,
@@ -31,6 +30,12 @@ import {
   stripRtfToPlainText,
   tokenizeDataImages,
 } from '../utils/aiQuestionUtils';
+import {
+  detectQuestionSourceFormat,
+  enhanceQuestionsWithGemini,
+  extractQuestionsWithGemini,
+  generateQuestionsWithGemini,
+} from '../utils/connectionUtils';
 import { localVerifyAndFixDrafts } from '../utils/questionAnalysis';
 
 interface SmartImportPanelProps {
@@ -52,14 +57,27 @@ interface AttachedVisionImage {
 
 type StudioMode = 'extract' | 'generate';
 
-function compressImageDataUrl(dataUrl: string, fallbackMime: string): Promise<{ mimeType: string; data: string; previewUrl: string }> {
+interface CompressImageOptions {
+  maxDim?: number;
+  maxDataUrlLength?: number;
+  quality?: number;
+}
+
+function compressImageDataUrl(
+  dataUrl: string,
+  fallbackMime: string,
+  opts: CompressImageOptions = {}
+): Promise<{ mimeType: string; data: string; previewUrl: string }> {
+  const targetMaxDim = opts.maxDim ?? 1380;
+  const targetMaxLength = opts.maxDataUrlLength ?? 340_000;
+  const targetQuality = opts.quality ?? 0.76;
+
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
-      const maxDim = 1500;
-      let width = img.naturalWidth || img.width;
-      let height = img.naturalHeight || img.height;
-      if (width <= maxDim && height <= maxDim && dataUrl.length <= 450_000) {
+      const natW = img.naturalWidth || img.width;
+      const natH = img.naturalHeight || img.height;
+      if (natW <= targetMaxDim && natH <= targetMaxDim && dataUrl.length <= targetMaxLength) {
         const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
         resolve({
           mimeType: match?.[1] || fallbackMime || 'image/jpeg',
@@ -68,12 +86,8 @@ function compressImageDataUrl(dataUrl: string, fallbackMime: string): Promise<{ 
         });
         return;
       }
-      const scale = Math.min(1, maxDim / Math.max(width, height));
-      width = Math.max(1, Math.round(width * scale));
-      height = Math.max(1, Math.round(height * scale));
+
       const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
         const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
@@ -84,15 +98,31 @@ function compressImageDataUrl(dataUrl: string, fallbackMime: string): Promise<{ 
         });
         return;
       }
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, width, height);
-      ctx.drawImage(img, 0, 0, width, height);
-      const jpegUrl = canvas.toDataURL('image/jpeg', 0.78);
-      const base64 = jpegUrl.split(',')[1] || '';
+
+      let curMaxDim = targetMaxDim;
+      let curQuality = targetQuality;
+      let bestUrl = '';
+
+      for (let pass = 0; pass < 3; pass++) {
+        const scale = Math.min(1, curMaxDim / Math.max(natW, natH));
+        const width = Math.max(1, Math.round(natW * scale));
+        const height = Math.max(1, Math.round(natH * scale));
+        canvas.width = width;
+        canvas.height = height;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        bestUrl = canvas.toDataURL('image/jpeg', curQuality);
+        if (bestUrl.length <= targetMaxLength) break;
+        curMaxDim = Math.max(720, Math.round(curMaxDim * 0.76));
+        curQuality = Math.max(0.48, curQuality - 0.13);
+      }
+
+      const base64 = bestUrl.split(',')[1] || '';
       resolve({
         mimeType: 'image/jpeg',
         data: base64,
-        previewUrl: jpegUrl,
+        previewUrl: bestUrl,
       });
     };
     img.onerror = () => {
@@ -164,10 +194,16 @@ async function extractPdfContentWithVisionFallback(
   if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
     pdfjsLib.GlobalWorkerOptions.workerSrc = workerModule.default;
   }
-  const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buffer) }).promise;
+  let pdf;
+  try {
+    pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buffer) }).promise;
+  } catch {
+    // Fallback without external worker URL if strict CSP/proxy blocks worker script
+    pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buffer), disableWorker: true } as never).promise;
+  }
   let combinedHtml = '';
   const visionImages: AttachedVisionImage[] = [];
-  const maxPagesToRender = 16;
+  const maxPagesToRender = 20;
 
   const OPS = (pdfjsLib as { OPS?: Record<string, number> }).OPS || {};
   const imageOpCodes = new Set<number>(
@@ -231,14 +267,18 @@ async function extractPdfContentWithVisionFallback(
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         await page.render({ canvasContext: ctx, viewport, canvas } as never).promise;
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
-        const base64 = dataUrl.split(',')[1] || '';
-        if (base64) {
+        const rawDataUrl = canvas.toDataURL('image/jpeg', 0.8);
+        const compressed = await compressImageDataUrl(rawDataUrl, 'image/jpeg', {
+          maxDim: 1350,
+          maxDataUrlLength: 310_000,
+          quality: 0.74,
+        });
+        if (compressed.data) {
           visionImages.push({
             name: `${baseName} (Hal. ${i})`,
-            mimeType: 'image/jpeg',
-            data: base64,
-            previewUrl: dataUrl,
+            mimeType: compressed.mimeType,
+            data: compressed.data,
+            previewUrl: compressed.previewUrl,
           });
           // Skip duplicating raw text if Vision is already reading the full rendered page cleanly
           continue;
@@ -272,6 +312,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
   const [studioMode, setStudioMode] = useState<StudioMode>('extract');
   const [rawHtmlContent, setRawHtmlContent] = useState('');
   const [fileName, setFileName] = useState<string | null>(null);
+  const [lastFileMeta, setLastFileMeta] = useState<{ fileName: string; mimeType: string } | null>(null);
   const [attachedImages, setAttachedImages] = useState<AttachedVisionImage[]>([]);
   const [autoSolveMissingKeys, setAutoSolveMissingKeys] = useState(true);
 
@@ -283,6 +324,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
   const [genKesulitan, setGenKesulitan] = useState<'Campuran' | 'Mudah' | 'Sedang' | 'Sulit'>('Campuran');
   const [genSertakanTabel, setGenSertakanTabel] = useState(true);
 
+  const [isReadingFile, setIsReadingFile] = useState(false);
   const [isParsing, setIsParsing] = useState(false);
   const [aiProgressText, setAiProgressText] = useState<string | null>(null);
   const [enhancingAction, setEnhancingAction] = useState<string | null>(null);
@@ -290,6 +332,13 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<ParsedQuestionDraft[]>([]);
+
+  const detectedFormatInfo = detectQuestionSourceFormat({
+    fileName: lastFileMeta?.fileName || fileName,
+    mimeType: lastFileMeta?.mimeType,
+    content: rawHtmlContent,
+    imageCount: attachedImages.length,
+  });
 
   useEffect(() => {
     if (studioMode === 'extract' && pasteEditorRef.current && rawHtmlContent) {
@@ -305,19 +354,22 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
     const list = Array.from(files);
     if (list.length === 0) return;
 
-    const imageExts = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif', 'tiff', 'tif', 'heic']);
-    const spreadsheetExts = new Set(['xlsx', 'xls', 'ods', 'csv', 'tsv']);
-
+    setIsReadingFile(true);
     try {
       let accumulatedHtml = rawHtmlContent && hasMeaningfulHtmlContent(rawHtmlContent) && list.length > 1 ? rawHtmlContent : '';
 
       for (const file of list) {
-        const ext = file.name.split('.').pop()?.toLowerCase() || '';
-        if (file.type.startsWith('image/') || imageExts.has(ext)) {
+        const fileFormat = detectQuestionSourceFormat({
+          fileName: file.name,
+          mimeType: file.type,
+        }).format;
+        setLastFileMeta({ fileName: file.name, mimeType: file.type });
+
+        if (fileFormat === 'image') {
           const img = await fileToBase64Image(file);
           setAttachedImages((prev) => [...prev, img]);
           setFileName((prev) => (prev ? `${prev}, ${file.name}` : file.name));
-        } else if (ext === 'docx') {
+        } else if (fileFormat === 'docx') {
           setFileName(file.name);
           const [buffer, mammoth] = await Promise.all([file.arrayBuffer(), import('mammoth')]);
           const result = await mammoth.convertToHtml(
@@ -331,7 +383,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
             }
           );
           accumulatedHtml = accumulatedHtml ? `${accumulatedHtml}\n${result.value}` : result.value;
-        } else if (ext === 'pdf') {
+        } else if (fileFormat === 'pdf') {
           setFileName(file.name);
           const buffer = await file.arrayBuffer();
           const { html, visionImages } = await extractPdfContentWithVisionFallback(buffer, file.name);
@@ -344,7 +396,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
               `PDF siap diekstrak (${visionImages.length} halaman visual/scan${html.trim() ? ' + teks' : ''}). Klik "Ekstrak dengan Smart AI (Vision & Auto-Kunci)".`
             );
           }
-        } else if (spreadsheetExts.has(ext)) {
+        } else if (fileFormat === 'spreadsheet') {
           setFileName(file.name);
           const [buffer, XLSX] = await Promise.all([file.arrayBuffer(), import('xlsx')]);
           const wb = XLSX.read(buffer, { type: 'array' });
@@ -354,11 +406,11 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
           }).filter(Boolean);
           const joined = sheetBlocks.join('\n');
           accumulatedHtml = accumulatedHtml ? `${accumulatedHtml}\n${joined}` : joined;
-        } else if (ext === 'html' || ext === 'htm') {
+        } else if (fileFormat === 'html') {
           setFileName(file.name);
           const cleaned = sanitizeHtmlImport(await file.text());
           accumulatedHtml = accumulatedHtml ? `${accumulatedHtml}\n${cleaned}` : cleaned;
-        } else if (ext === 'rtf') {
+        } else if (fileFormat === 'rtf') {
           setFileName(file.name);
           const plain = stripRtfToPlainText(await file.text());
           const htmlText = plain
@@ -387,6 +439,8 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
       setErrorMsg(
         err instanceof Error ? `Gagal membaca file: ${err.message}` : 'Gagal mengekstrak dokumen.'
       );
+    } finally {
+      setIsReadingFile(false);
     }
   };
 
@@ -435,7 +489,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
       return;
     }
     setIsParsing(true);
-    setAiProgressText('Menyiapkan dokumen untuk Smart AI (Gratis)...');
+    setAiProgressText('Menyiapkan dokumen untuk Smart AI Gemini (Gratis)...');
     setErrorMsg(null);
     setSuccessMsg(null);
 
@@ -445,9 +499,13 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
         ? tokenizeDataImages(content)
         : { cleanedHtml: '', assets: {} as Record<string, string> };
       const compactHtml = hasTextOrHtml ? stripHtmlBoilerplateForAi(cleanedHtml) : '';
-      // Keep text chunks compact (~3,800 chars) and Vision requests 1 image per call so every API turn finishes rapidly (<10s) without proxy timeouts
+      // Keep text chunks compact (~3,800 chars) and Vision requests 1 image per call so every API turn finishes rapidly without proxy timeouts
       const textChunks = compactHtml ? chunkHtmlForAi(compactHtml, 3800) : [];
-      const queue: Array<{ content: string; images: Array<{ mimeType: string; data: string }> }> = [];
+      const queue: Array<{
+        content: string;
+        images: Array<{ mimeType: string; data: string }>;
+        downscaled?: boolean;
+      }> = [];
 
       for (const tc of textChunks) {
         queue.push({ content: tc, images: [] });
@@ -475,34 +533,28 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
             : 'Smart AI sedang mengekstrak & menyusun kunci jawaban...'
         );
 
-        const result = await fetchJsonWithRetry<{
-          questions?: ParsedQuestionDraft[];
-          modelUsed?: string;
-          error?: string;
-          warning?: string;
-        }>({
-          url: '/api/gemini/parse-questions',
-          init: {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              content: reqItem.content,
-              images: reqItem.images,
-              mataPelajaran: activeSubject,
-              autoSolveMissingKeys,
-            }),
+        const result = await extractQuestionsWithGemini(
+          {
+            content: reqItem.content,
+            images: reqItem.images,
+            mataPelajaran: activeSubject,
+            autoSolveMissingKeys,
+            fileName: lastFileMeta?.fileName || fileName,
+            mimeType: lastFileMeta?.mimeType,
           },
-          timeoutMs: 32_000,
-          maxRetries: 2,
-          baseDelayMs: 700,
-          onRetry: (attempt) => {
-            setAiProgressText(
-              `Menyambung ulang bagian ${stepIndex + 1}/${queue.length} (percobaan ${attempt + 1})...`
-            );
-          },
-        });
+          {
+            timeoutMs: 38_000,
+            maxRetries: 2,
+            baseDelayMs: 700,
+            onRetry: (attempt) => {
+              setAiProgressText(
+                `Menyambung ulang bagian ${stepIndex + 1}/${queue.length} (percobaan ${attempt + 1})...`
+              );
+            },
+          }
+        );
 
-        // Adaptive self-healing: if a large text chunk still timed out or was too large, split it in half and retry cleanly
+        // Adaptive self-healing #1: split large text chunks in half on timeout/413/network
         if (
           !result.ok &&
           (result.wasTimeoutOrNetwork || result.wasPayloadTooLarge) &&
@@ -518,6 +570,33 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
             );
             continue;
           }
+        }
+
+        // Adaptive self-healing #2: downscale heavy Vision image/PDF scan once if timeout/413/network occurred
+        if (
+          !result.ok &&
+          (result.wasTimeoutOrNetwork || result.wasPayloadTooLarge) &&
+          reqItem.images.length > 0 &&
+          !reqItem.downscaled
+        ) {
+          setAiProgressText(`Memperkecil resolusi gambar bagian ${stepIndex + 1} agar koneksi lebih ringan...`);
+          const shrunkImages = await Promise.all(
+            reqItem.images.map(async (im) => {
+              const dataUrl = `data:${im.mimeType};base64,${im.data}`;
+              const shrunk = await compressImageDataUrl(dataUrl, im.mimeType, {
+                maxDim: 920,
+                maxDataUrlLength: 175_000,
+                quality: 0.56,
+              });
+              return { mimeType: shrunk.mimeType, data: shrunk.data };
+            })
+          );
+          queue[stepIndex] = {
+            ...reqItem,
+            images: shrunkImages,
+            downscaled: true,
+          };
+          continue;
         }
 
         if (!result.ok) {
@@ -572,29 +651,22 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
     setSuccessMsg(null);
 
     try {
-      const result = await fetchJsonWithRetry<{
-        questions?: ParsedQuestionDraft[];
-        modelUsed?: string;
-        error?: string;
-      }>({
-        url: '/api/gemini/generate-questions',
-        init: {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            topik: genTopik,
-            mataPelajaran: activeSubject,
-            kelas: genKelas,
-            jumlah: genJumlah,
-            tipe: genTipe,
-            kesulitan: genKesulitan,
-            sertakanTabel: genSertakanTabel,
-          }),
+      const result = await generateQuestionsWithGemini(
+        {
+          topik: genTopik,
+          mataPelajaran: activeSubject,
+          kelas: genKelas,
+          jumlah: genJumlah,
+          tipe: genTipe,
+          kesulitan: genKesulitan,
+          sertakanTabel: genSertakanTabel,
         },
-        timeoutMs: 36_000,
-        maxRetries: 2,
-        baseDelayMs: 700,
-      });
+        {
+          timeoutMs: 38_000,
+          maxRetries: 2,
+          baseDelayMs: 700,
+        }
+      );
 
       if (!result.ok) {
         setErrorMsg(result.errorMessage || 'Gagal membuat soal dengan Smart AI.');
@@ -642,26 +714,18 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
           return { ...q, pertanyaanHtml: strippedHtml };
         });
 
-        const result = await fetchJsonWithRetry<{
-          questions?: ParsedQuestionDraft[];
-          modelUsed?: string;
-          error?: string;
-          warning?: string;
-        }>({
-          url: '/api/gemini/enhance-questions',
-          init: {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              questions: compactBatch,
-              action,
-              mataPelajaran: activeSubject,
-            }),
+        const result = await enhanceQuestionsWithGemini(
+          {
+            questions: compactBatch,
+            action,
+            mataPelajaran: activeSubject,
           },
-          timeoutMs: 32_000,
-          maxRetries: 2,
-          baseDelayMs: 700,
-        });
+          {
+            timeoutMs: 36_000,
+            maxRetries: 2,
+            baseDelayMs: 700,
+          }
+        );
 
         if (!result.ok) {
           const msg = result.errorMessage || 'Gagal menyempurnakan soal melalui Smart AI.';
@@ -870,16 +934,27 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
               <p className="mt-0.5 text-xs text-slate-500">
                 Mendukung format apa pun: <strong>.docx</strong> (Word), <strong>.pdf</strong> (teks/scan), <strong>.xlsx/.xls/.csv</strong>, <strong>.html/.rtf/.md/.txt/.json</strong>, dan <strong>foto/screenshot</strong>
               </p>
-              {fileName && (
+              {isReadingFile && (
+                <span className="mt-2.5 inline-flex items-center gap-1.5 rounded-xl bg-white/90 px-3 py-1 text-xs font-semibold text-emerald-700 border border-emerald-300/60">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                  <span>Membaca &amp; mendeteksi format dokumen...</span>
+                </span>
+              )}
+              {!isReadingFile && fileName && (
                 <span className="mt-2.5 inline-flex items-center gap-1.5 rounded-xl bg-white/80 px-3 py-1 text-xs font-medium text-emerald-800 border border-emerald-300/60 max-w-full">
                   <FileText className="h-3.5 w-3.5 shrink-0" />
                   <span className="truncate max-w-[220px] sm:max-w-md">{fileName}</span>
                 </span>
               )}
+              {!isReadingFile && detectedFormatInfo.format !== 'empty' && (
+                <span className="mt-1.5 text-[11px] font-medium text-emerald-800/90">
+                  Format terdeteksi otomatis: <strong>{detectedFormatInfo.label}</strong>
+                </span>
+              )}
               <input
                 type="file"
                 multiple
-                accept=".docx,.pdf,.xlsx,.xls,.ods,.csv,.tsv,.txt,.md,.html,.htm,.rtf,.json,.xml,.png,.jpg,.jpeg,.webp,.gif,.bmp,.svg,.avif,image/*"
+                accept=".docx,.pdf,.xlsx,.xls,.ods,.csv,.tsv,.txt,.md,.html,.htm,.rtf,.json,.xml,.png,.jpg,.jpeg,.webp,.gif,.bmp,.svg,.avif,image/*,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                 className="hidden"
                 onChange={(e) => {
                   const picked = e.target.files ? Array.from(e.target.files) : [];
@@ -962,30 +1037,32 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
               <button
                 type="button"
-                disabled={isParsing}
+                disabled={isParsing || isReadingFile}
                 onClick={handleAIParse}
                 className="btn-press inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-60 shadow-sm"
               >
-                {isParsing ? (
+                {isParsing || isReadingFile ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
                   <Sparkles className="h-4 w-4" />
                 )}
                 <span>
-                  {isParsing
-                    ? aiProgressText || 'AI Sedang Mengekstrak & Menganalisis...'
-                    : 'Ekstrak dengan Smart AI (Vision & Auto-Kunci)'}
+                  {isReadingFile
+                    ? 'Memproses File...'
+                    : isParsing
+                      ? aiProgressText || 'AI Sedang Mengekstrak & Menganalisis...'
+                      : 'Ekstrak dengan Smart AI (Vision & Auto-Kunci)'}
                 </span>
               </button>
 
               <button
                 type="button"
-                disabled={isParsing}
+                disabled={isParsing || isReadingFile}
                 onClick={handleLocalParse}
                 className="btn-press inline-flex items-center gap-2 rounded-xl border border-white/65 bg-white/60 px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-white/85"
               >
                 <Wand2 className="h-4 w-4 text-emerald-700" />
-                <span>Deteksi Cerdas Lokal (Gratis Tanpa Limit)</span>
+                <span>Deteksi Cerdas Lokal (Offline)</span>
               </button>
             </div>
           </div>
@@ -1114,23 +1191,13 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={isParsing}
+                  disabled={isParsing || isReadingFile}
                   onClick={handleAIParse}
                   className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
                   <span>Coba Lagi Smart AI (Gratis)</span>
                 </button>
-                {hasMeaningfulHtmlContent(pasteEditorRef.current?.innerHTML ?? rawHtmlContent) && (
-                  <button
-                    type="button"
-                    onClick={handleLocalParse}
-                    className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-1.5 font-semibold text-red-700 hover:bg-red-100/60"
-                  >
-                    <Wand2 className="h-3.5 w-3.5" />
-                    <span>Gunakan Parser Lokal</span>
-                  </button>
-                )}
               </div>
             )}
           </div>

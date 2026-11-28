@@ -322,20 +322,21 @@ async function callGeminiWithResilience(
 }
 
 async function executeGeminiWithResilience(ai: GoogleGenAI, opts: ResilienceCallOptions) {
-  const now = Date.now();
+  const startedAt = Date.now();
+  const now = startedAt;
   const liteInBackoff = now < (modelBackoffUntilMs['gemini-3.1-flash-lite'] || 0);
   const hydrogenInBackoff = now < (modelBackoffUntilMs['gemini-4-hydrogen'] || 0);
 
   const litePlan = {
     model: 'gemini-3.1-flash-lite',
     retries: 1,
-    timeoutMs: 22000,
+    timeoutMs: 14_000,
     thinkingLevel: opts.preferMinimalLite ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
   };
   const hydrogenPlan = {
     model: 'gemini-4-hydrogen',
     retries: 0,
-    timeoutMs: 24000,
+    timeoutMs: 14_000,
     thinkingLevel: ThinkingLevel.LOW,
   };
 
@@ -356,6 +357,10 @@ async function executeGeminiWithResilience(ai: GoogleGenAI, opts: ResilienceCall
     const hasNextModel = pIdx < modelPlans.length - 1;
 
     for (let attempt = 0; attempt <= plan.retries; attempt++) {
+      // Keep total server latency strictly bounded under browser/proxy 35s thresholds
+      if (attempt > 0 && Date.now() - startedAt > 12_000) {
+        break;
+      }
       try {
         const response = await runWithAbortTimeout(
           (abortSignal) => {
@@ -402,7 +407,7 @@ async function executeGeminiWithResilience(ai: GoogleGenAI, opts: ResilienceCall
           modelBackoffUntilMs[plan.model] = Date.now() + effectiveBackoff;
 
           if (!isDaily && attempt < plan.retries && effectiveBackoff <= 12_000) {
-            await sleep(Math.min(2500, Math.max(1000, effectiveBackoff / 4)));
+            await sleep(Math.min(2000, Math.max(800, effectiveBackoff / 4)));
             continue;
           }
           if (hasNextModel) {
@@ -412,11 +417,11 @@ async function executeGeminiWithResilience(ai: GoogleGenAI, opts: ResilienceCall
           break;
         }
 
-        if (attempt < plan.retries) {
+        if (attempt < plan.retries && Date.now() - startedAt <= 12_000) {
           console.info(
             `[Gemini] ${plan.model} percobaan ${attempt + 1} gagal (${errText}), mencoba ulang...`
           );
-          await sleep(600 * Math.pow(2, attempt));
+          await sleep(500 * Math.pow(2, attempt));
         } else if (hasNextModel) {
           console.info(`[Gemini] ${plan.model} gagal (${errText}), beralih ke model cadangan.`);
         }
@@ -577,7 +582,7 @@ app.get('/api/version-stream', (req, res) => {
   });
 });
 
-app.get('/api/gemini/status', (_req, res) => {
+function sendGeminiStatus(_req: express.Request, res: express.Response) {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   const apiKey = process.env.GEMINI_API_KEY;
   const configured = Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
@@ -586,11 +591,17 @@ app.get('/api/gemini/status', (_req, res) => {
     configured,
     liteReady: configured && now >= (modelBackoffUntilMs['gemini-3.1-flash-lite'] || 0),
     hydrogenReady: configured && now >= (modelBackoffUntilMs['gemini-4-hydrogen'] || 0),
+    freeModels: ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
   });
-});
+}
+
+app.get('/api/gemini/status', sendGeminiStatus);
+app.get('/api/gemini/health', sendGeminiStatus);
 
 // Server-side Smart AI Multimodal Question Parser (HTML/Word/PDF/Images + Chunking + Auto-Solve)
 app.post('/api/gemini/parse-questions', async (req, res) => {
+  req.setTimeout?.(65_000);
+  res.setTimeout?.(65_000);
   if (!enforceAiRateLimit(req, res, teacherAiRateLimiter)) return;
   try {
     const {
@@ -599,12 +610,14 @@ app.post('/api/gemini/parse-questions', async (req, res) => {
       assets: clientAssets = {},
       mataPelajaran = 'Umum',
       autoSolveMissingKeys = true,
+      sourceFormat = 'auto',
     } = req.body as {
       content?: string;
       images?: Array<{ mimeType: string; data: string }>;
       assets?: Record<string, string>;
       mataPelajaran?: string;
       autoSolveMissingKeys?: boolean;
+      sourceFormat?: string;
     };
 
     const validImages = Array.isArray(images)
@@ -656,8 +669,13 @@ app.post('/api/gemini/parse-questions', async (req, res) => {
     }
 
     const chunks = compactHtml ? chunkHtmlForAi(compactHtml, 4200) : [];
+    const formatHint =
+      sourceFormat && sourceFormat !== 'auto'
+        ? `Format sumber terdeteksi otomatis: ${String(sourceFormat).toUpperCase()}. `
+        : '';
     const systemInstruction =
       'Anda adalah pakar ekstraktor & konverter soal CBT madrasah MTs Nurul Hijrah yang sangat cerdas dan mampu memahami SEGALA FORMAT dokumen. ' +
+      formatHint +
       'Anda mampu membaca soal dari: HTML Microsoft Word (<ol>/<li>, nested list, tabel tata letak 2 kolom), Excel/CSV/TSV berbentuk tabel baris-kolom (Kolom Soal | Opsi A-E | Kunci), PDF teks maupun foto/scan dokumen, Markdown, JSON/XML, RTF, hingga teks mentah TANPA penomoran atau teks dengan nomor Romawi/Arab-Latin, opsi sebaris (a. ... b. ... c. ...), kunci jawaban di akhir dokumen ("Kunci Jawaban"), maupun tanda bintang/bold pada jawaban benar. ' +
       'Selalu pertahankan HTML tabel DATA soal (<table>, <thead>, <tbody>, <tr>, <th>, <td>), tag gambar (<img src="__CBT_IMG_...">), pemformatan <b>/<strong>/<i>/<sub>/<sup>, aksara Arab berharakat, serta simbol matematika. ' +
       'Opsi jawaban WAJIB bersih tanpa awalan A./B./C./1. dan berurutan A=opsi[0], B=opsi[1], C=opsi[2], D=opsi[3], E=opsi[4]. Pastikan huruf pada kunciJawaban PERSIS menunjuk indeks jawaban yang benar.';
