@@ -121,3 +121,28 @@ test('parseRichHtmlQuestions handles Word <ol>/<li> lists, inner numbered statem
   assert.deepEqual(parsed[2].opsi, ['54', '56', '63', '64']);
   assert.deepEqual(parsed[2].kunciJawaban, ['B']);
 });
+
+test('parseRichHtmlQuestions skips document title preamble and extracts explicit Tipe and Bobot lines cleanly', () => {
+  const docWithCover = `
+    <p><strong>FORMAT SOAL CBT MTs NURUL HIJRAH</strong></p>
+    <p>Petunjuk: Edit soal di bawah lalu unggah ke Import Soal.</p>
+    <p>1. Manakah yang termasuk bilangan prima?</p>
+    <p>A. 2</p>
+    <p>B. 4</p>
+    <p>C. 5</p>
+    <p>D. 9</p>
+    <p>Tipe: PG_KOMPLEKS</p>
+    <p>Bobot: 18</p>
+    <p>Kunci Jawaban: A, C</p>
+    <p>Pembahasan: Bilangan prima pada opsi adalah 2 dan 5.</p>
+  `;
+
+  const parsed = parseRichHtmlQuestions(docWithCover);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].tipe, 'PG_KOMPLEKS');
+  assert.equal(parsed[0].bobot, 18);
+  assert.deepEqual(parsed[0].kunciJawaban, ['A', 'C']);
+  assert.ok(!parsed[0].pertanyaanHtml.includes('Tipe:'));
+  assert.ok(!parsed[0].pertanyaanHtml.includes('Bobot:'));
+  assert.equal(parsed[0].pembahasan, 'Bilangan prima pada opsi adalah 2 dan 5.');
+});

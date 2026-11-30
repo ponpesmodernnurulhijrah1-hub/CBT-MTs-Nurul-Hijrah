@@ -59,6 +59,7 @@ app.use(['/api', '/version.json'], (req, res, next) => {
     'Access-Control-Allow-Headers',
     'Content-Type, Accept, Cache-Control, X-Requested-With'
   );
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
   res.setHeader('Access-Control-Max-Age', '86400');
   if (req.method === 'OPTIONS') {
     res.status(204).end();
@@ -1764,13 +1765,6 @@ Pastikan opsi bersih tanpa huruf A./B./C., kunciJawaban akurat, dan sertakan pem
     const { status, message } = formatGeminiErrorMessage(err);
     res.status(status).json({ error: message });
   }
-});
-
-app.all('/api/*', (_req, res) => {
-  res.status(404).json({
-    error: 'Endpoint API tidak ditemukan di server.',
-    code: 'API_NOT_FOUND',
-  });
 });
 
 // Guarantee unknown /api/* requests always receive JSON 404 instead of falling through to Vite SPA HTML

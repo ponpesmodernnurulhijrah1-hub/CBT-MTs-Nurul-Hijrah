@@ -13,9 +13,25 @@ import {
   X,
   Plus,
   Loader2,
+  Download,
+  AlertTriangle,
+  XCircle,
 } from 'lucide-react';
 import type { Question, QuestionType } from '../types/cbt';
-import { parseRichHtmlQuestions, type ParsedQuestionDraft } from '../utils/questionParser';
+import {
+  parseCsvTextToRows,
+  parseRichHtmlQuestions,
+  type ParsedQuestionDraft,
+} from '../utils/questionParser';
+import {
+  validateImportedContent,
+  type ImportValidationIssue,
+  type ImportValidationReport,
+} from '../utils/importValidation';
+import {
+  downloadQuestionTemplateCsv,
+  downloadQuestionTemplateDocx,
+} from '../utils/questionTemplates';
 import { getOptionLetter } from '../utils/examLogic';
 
 import {
@@ -333,6 +349,8 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<ParsedQuestionDraft[]>([]);
+  const [validationReport, setValidationReport] = useState<ImportValidationReport | null>(null);
+  const skipNextLiveValidationRef = useRef(false);
 
   const detectedFormatInfo = detectQuestionSourceFormat({
     fileName: lastFileMeta?.fileName || fileName,
@@ -353,6 +371,94 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
     }
   }, [studioMode, rawHtmlContent]);
 
+  useEffect(() => {
+    if (studioMode !== 'extract') return;
+    if (skipNextLiveValidationRef.current) {
+      skipNextLiveValidationRef.current = false;
+      return;
+    }
+    const trimmed = rawHtmlContent.trim();
+    if (!trimmed || !hasMeaningfulHtmlContent(trimmed)) {
+      if (!trimmed && attachedImages.length === 0) {
+        setValidationReport(null);
+      }
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const report = validateImportedContent({
+        htmlOrText: rawHtmlContent,
+        fileName: lastFileMeta?.fileName || fileName,
+        hasAttachedImages: attachedImages.length > 0,
+      });
+      setValidationReport(report);
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [studioMode, rawHtmlContent, fileName, lastFileMeta, attachedImages.length]);
+
+  const handleFocusValidationIssue = (issue: ImportValidationIssue) => {
+    const editor = pasteEditorRef.current;
+    if (!editor) return;
+
+    // Clear previous highlight styles
+    editor.querySelectorAll('[data-val-highlight="true"]').forEach((node) => {
+      node.removeAttribute('data-val-highlight');
+      (node as HTMLElement).style.backgroundColor = '';
+      (node as HTMLElement).style.outline = '';
+    });
+
+    const tables = Array.from(editor.querySelectorAll('table'));
+    if (
+      (validationReport?.formatKind === 'csv' || validationReport?.formatKind === 'spreadsheet') &&
+      tables.length > 0
+    ) {
+      const allRows = Array.from(tables[0].querySelectorAll('tr'));
+      const snippetProbe = issue.snippet?.split('|')[0]?.replace(/…$/, '').trim().toLowerCase();
+      const targetRow = (
+        allRows.find((tr, rIdx) => {
+          if (rIdx === 0 && issue.lineNumber > 1) return false;
+          if (issue.questionNumber !== undefined) {
+            const firstCell = (tr.querySelector('td, th')?.textContent || '').trim();
+            if (firstCell === String(issue.questionNumber)) return true;
+          }
+          const text = (tr.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          return Boolean(snippetProbe && snippetProbe.length > 2 && text.includes(snippetProbe));
+        }) || allRows[issue.lineNumber - 1]
+      ) as HTMLElement | undefined;
+      if (targetRow) {
+        targetRow.setAttribute('data-val-highlight', 'true');
+        targetRow.style.backgroundColor =
+          issue.severity === 'error' ? 'rgba(254, 202, 202, 0.7)' : 'rgba(253, 230, 138, 0.7)';
+        targetRow.style.outline =
+          issue.severity === 'error' ? '2px solid #dc2626' : '2px solid #d97706';
+        targetRow.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+      }
+    }
+
+    const blockEls = Array.from(
+      editor.querySelectorAll('p, li, div, h1, h2, h3, h4, h5, h6, tr')
+    ).filter((el) => (el.textContent || '').trim().length > 0);
+    const targetEl =
+      blockEls.find(
+        (el) =>
+          issue.snippet &&
+          (el.textContent || '')
+            .replace(/\s+/g, ' ')
+            .toLowerCase()
+            .includes(issue.snippet.replace(/…$/, '').slice(0, 28).toLowerCase())
+      ) || (blockEls[issue.lineNumber - 1] as HTMLElement | undefined);
+
+    if (targetEl) {
+      const htmlEl = targetEl as HTMLElement;
+      htmlEl.setAttribute('data-val-highlight', 'true');
+      htmlEl.style.backgroundColor =
+        issue.severity === 'error' ? 'rgba(254, 202, 202, 0.65)' : 'rgba(253, 230, 138, 0.65)';
+      htmlEl.style.outline =
+        issue.severity === 'error' ? '2px solid #dc2626' : '2px solid #d97706';
+      htmlEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  };
+
   const handleFilesInput = async (files: FileList | File[]) => {
     setErrorMsg(null);
     setSuccessMsg(null);
@@ -360,8 +466,11 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
     if (list.length === 0) return;
 
     setIsReadingFile(true);
+    setValidationReport(null);
     try {
       let accumulatedHtml = rawHtmlContent && hasMeaningfulHtmlContent(rawHtmlContent) && list.length > 1 ? rawHtmlContent : '';
+      let immediateValidationReport: ImportValidationReport | null = null;
+      let totalImageAttachments = attachedImages.length;
 
       for (const file of list) {
         const fileFormat = detectQuestionSourceFormat({
@@ -372,6 +481,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
 
         if (fileFormat === 'image') {
           const img = await fileToBase64Image(file);
+          totalImageAttachments++;
           setAttachedImages((prev) => [...prev, img]);
           setFileName((prev) => (prev ? `${prev}, ${file.name}` : file.name));
         } else if (fileFormat === 'docx') {
@@ -388,6 +498,10 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
             }
           );
           accumulatedHtml = accumulatedHtml ? `${accumulatedHtml}\n${result.value}` : result.value;
+          immediateValidationReport = validateImportedContent({
+            htmlOrText: accumulatedHtml,
+            fileName: file.name,
+          });
         } else if (fileFormat === 'pdf') {
           setFileName(file.name);
           const buffer = await file.arrayBuffer();
@@ -396,25 +510,65 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
             accumulatedHtml = accumulatedHtml ? `${accumulatedHtml}\n${html}` : html;
           }
           if (visionImages.length > 0) {
+            totalImageAttachments += visionImages.length;
             setAttachedImages((prev) => [...prev, ...visionImages]);
             setSuccessMsg(
               `PDF siap diekstrak (${visionImages.length} halaman visual/scan${html.trim() ? ' + teks' : ''}). Klik "Ekstrak dengan Smart AI (Vision & Auto-Kunci)".`
             );
+          } else if (accumulatedHtml.trim()) {
+            immediateValidationReport = validateImportedContent({
+              htmlOrText: accumulatedHtml,
+              fileName: file.name,
+              hasAttachedImages: totalImageAttachments > 0,
+            });
           }
         } else if (fileFormat === 'spreadsheet') {
           setFileName(file.name);
-          const [buffer, XLSX] = await Promise.all([file.arrayBuffer(), import('xlsx')]);
-          const wb = XLSX.read(buffer, { type: 'array' });
-          const sheetBlocks = wb.SheetNames.map((name) => {
-            const rows = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[name], { header: 1 });
-            return formatSpreadsheetRowsToHtml(rows, wb.SheetNames.length > 1 ? name : undefined);
-          }).filter(Boolean);
-          const joined = sheetBlocks.join('\n');
-          accumulatedHtml = accumulatedHtml ? `${accumulatedHtml}\n${joined}` : joined;
+          const ext = file.name.split('.').pop()?.toLowerCase() || '';
+          const isDelimitedText =
+            ext === 'csv' ||
+            ext === 'tsv' ||
+            file.type === 'text/csv' ||
+            file.type === 'text/tab-separated-values';
+
+          if (isDelimitedText) {
+            const rawCsv = await file.text();
+            immediateValidationReport = validateImportedContent({
+              rawCsvText: rawCsv,
+              fileName: file.name,
+            });
+            const rows = parseCsvTextToRows(rawCsv);
+            const htmlTable = formatSpreadsheetRowsToHtml(rows);
+            if (htmlTable) {
+              accumulatedHtml = accumulatedHtml ? `${accumulatedHtml}\n${htmlTable}` : htmlTable;
+            }
+          } else {
+            const [buffer, XLSX] = await Promise.all([file.arrayBuffer(), import('xlsx')]);
+            const wb = XLSX.read(buffer, { type: 'array' });
+            const parsedSheets = wb.SheetNames.map((name) => ({
+              sheetName: name,
+              rows: XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[name], { header: 1 }),
+            }));
+            immediateValidationReport = validateImportedContent({
+              spreadsheetSheets: parsedSheets,
+              fileName: file.name,
+            });
+            const sheetBlocks = parsedSheets
+              .map(({ sheetName, rows }) =>
+                formatSpreadsheetRowsToHtml(rows, parsedSheets.length > 1 ? sheetName : undefined)
+              )
+              .filter(Boolean);
+            const joined = sheetBlocks.join('\n');
+            accumulatedHtml = accumulatedHtml ? `${accumulatedHtml}\n${joined}` : joined;
+          }
         } else if (fileFormat === 'html') {
           setFileName(file.name);
           const cleaned = sanitizeHtmlImport(await file.text());
           accumulatedHtml = accumulatedHtml ? `${accumulatedHtml}\n${cleaned}` : cleaned;
+          immediateValidationReport = validateImportedContent({
+            htmlOrText: accumulatedHtml,
+            fileName: file.name,
+          });
         } else if (fileFormat === 'rtf') {
           setFileName(file.name);
           const plain = stripRtfToPlainText(await file.text());
@@ -424,6 +578,10 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
             .filter(Boolean)
             .join('\n');
           accumulatedHtml = accumulatedHtml ? `${accumulatedHtml}\n${htmlText}` : htmlText;
+          immediateValidationReport = validateImportedContent({
+            htmlOrText: accumulatedHtml,
+            fileName: file.name,
+          });
         } else {
           setFileName(file.name);
           const text = await file.text();
@@ -433,6 +591,20 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
             .filter(Boolean)
             .join('\n');
           accumulatedHtml = accumulatedHtml ? `${accumulatedHtml}\n${htmlText}` : htmlText;
+          immediateValidationReport = validateImportedContent({
+            htmlOrText: accumulatedHtml,
+            fileName: file.name,
+          });
+        }
+      }
+
+      if (immediateValidationReport) {
+        skipNextLiveValidationRef.current = true;
+        setValidationReport(immediateValidationReport);
+        if (immediateValidationReport.errorCount > 0) {
+          setErrorMsg(
+            `Format file belum sesuai template (${immediateValidationReport.errorCount} error ditemukan). Periksa detail baris error di panel Validasi Format di bawah.`
+          );
         }
       }
 
@@ -786,15 +958,32 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
       return;
     }
     setErrorMsg(null);
+    const liveReport = validateImportedContent({
+      htmlOrText: content,
+      fileName: lastFileMeta?.fileName || fileName,
+      hasAttachedImages: attachedImages.length > 0,
+    });
+    setValidationReport(liveReport);
+
     const verified = tryRunLocalSmartParse(content);
     if (verified.length === 0) {
-      setErrorMsg('Pastikan soal memiliki penomoran (seperti 1., 2., 3. atau list Word) agar dapat dipisahkan otomatis.');
+      setErrorMsg(
+        liveReport.errorCount > 0
+          ? `Gagal mengekstrak: ditemukan ${liveReport.errorCount} error format. Perbaiki baris yang ditandai pada panel Validasi Format di atas.`
+          : 'Pastikan soal memiliki penomoran (seperti 1., 2., 3. atau tabel template) agar dapat dipisahkan otomatis.'
+      );
       return;
     }
     setDrafts(verified);
-    setSuccessMsg(
-      `Deteksi Cerdas Lokal (Gratis Tanpa Limit) berhasil mengekstrak ${verified.length} butir soal lengkap dengan kunci, level kognitif, tabel & gambar utuh.`
-    );
+    if (liveReport.errorCount > 0) {
+      setErrorMsg(
+        `Terbaca ${verified.length} draf soal, namun ada ${liveReport.errorCount} error format baris yang perlu diperiksa sebelum disimpan.`
+      );
+    } else {
+      setSuccessMsg(
+        `Deteksi Cerdas Lokal (Gratis Tanpa Limit) berhasil mengekstrak ${verified.length} butir soal lengkap dengan kunci, level kognitif, tabel & gambar utuh.`
+      );
+    }
   };
 
   const handleSaveAllDrafts = async () => {
@@ -830,6 +1019,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
       setAttachedImages([]);
       setFileName(null);
       setLastFileMeta(null);
+      setValidationReport(null);
       if (pasteEditorRef.current) pasteEditorRef.current.innerHTML = '';
 
       if (saveResult && saveResult.syncedToCloud === false) {
@@ -923,6 +1113,48 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
         {/* MODE 1: EXTRACT FROM WORD / PDF / IMAGE / PASTE */}
         {studioMode === 'extract' && (
           <div className="space-y-4">
+            {/* Downloadable Ready-to-Import Question Format Templates */}
+            <div className="glass-subtle flex flex-wrap items-center justify-between gap-3 rounded-2xl border-emerald-300/50 bg-emerald-500/8 px-4 py-3">
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-slate-900">
+                  Unduh Format Soal Siap Import (Soal + Kunci Jawaban)
+                </p>
+                <p className="text-[11px] text-slate-600">
+                  Isi soal &amp; kunci pada file template Word (.docx) atau CSV (.csv), lalu unggah kembali untuk langsung menjadi butir soal.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadQuestionTemplateDocx(activeSubject);
+                    setErrorMsg(null);
+                    setSuccessMsg(
+                      `Template Format Word (.docx) untuk ${activeSubject} berhasil diunduh. Isi soal & kunci lalu unggah kembali di sini.`
+                    );
+                  }}
+                  className="btn-press inline-flex items-center gap-1.5 rounded-xl border border-emerald-300/70 bg-white/85 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-white shadow-xs"
+                >
+                  <Download className="h-3.5 w-3.5 text-emerald-700" />
+                  <span>Unduh Format Word (.docx)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadQuestionTemplateCsv(activeSubject);
+                    setErrorMsg(null);
+                    setSuccessMsg(
+                      `Template Format CSV (.csv) untuk ${activeSubject} berhasil diunduh. Isi di Excel/Spreadsheet lalu unggah kembali di sini.`
+                    );
+                  }}
+                  className="btn-press inline-flex items-center gap-1.5 rounded-xl border border-sky-300/70 bg-white/85 px-3 py-1.5 text-xs font-semibold text-sky-900 hover:bg-white shadow-xs"
+                >
+                  <Download className="h-3.5 w-3.5 text-sky-700" />
+                  <span>Unduh Format CSV (.csv)</span>
+                </button>
+              </div>
+            </div>
+
             <label
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
@@ -959,6 +1191,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
               )}
               <input
                 type="file"
+                aria-label="Unggah file soal"
                 multiple
                 accept=".docx,.pdf,.xlsx,.xls,.ods,.csv,.tsv,.txt,.md,.html,.htm,.rtf,.json,.xml,.png,.jpg,.jpeg,.webp,.gif,.bmp,.svg,.avif,image/*,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                 className="hidden"
@@ -1034,6 +1267,121 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
                 className="rich-question-content glass-input min-h-[150px] max-h-[320px] overflow-y-auto rounded-2xl p-3.5 text-sm text-slate-900"
               />
             </div>
+
+            {/* Instant Template Validation Report */}
+            {validationReport &&
+              validationReport.formatKind !== 'empty' &&
+              (validationReport.issues.length > 0 || validationReport.totalDetectedQuestions > 0) && (
+                <div
+                  data-testid="import-validation-panel"
+                  className={`rounded-2xl border p-4 space-y-2.5 transition-colors ${
+                    validationReport.errorCount > 0
+                      ? 'border-red-300/80 bg-red-50/90 text-red-950'
+                      : validationReport.warningCount > 0
+                        ? 'border-amber-300/80 bg-amber-50/90 text-amber-950'
+                        : 'border-emerald-300/80 bg-emerald-50/85 text-emerald-950'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      {validationReport.errorCount > 0 ? (
+                        <XCircle className="h-4 w-4 text-red-600 shrink-0" />
+                      ) : validationReport.warningCount > 0 ? (
+                        <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
+                      ) : (
+                        <CheckCircle2 className="h-4 w-4 text-emerald-700 shrink-0" />
+                      )}
+                      <div>
+                        <p className="text-xs font-bold">
+                          {validationReport.errorCount > 0
+                            ? `Validasi Template: ${validationReport.errorCount} Error Format Ditemukan`
+                            : validationReport.warningCount > 0
+                              ? `Validasi Template: ${validationReport.warningCount} Peringatan Format`
+                              : `Validasi Format Lolos (${validationReport.totalDetectedQuestions} Soal Siap Impor)`}
+                        </p>
+                        <p className="text-[11px] opacity-85">{validationReport.summary}</p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold font-mono-tabular">
+                      {validationReport.errorCount > 0 && (
+                        <span className="rounded-lg bg-red-600 px-2 py-0.5 text-white">
+                          {validationReport.errorCount} Error
+                        </span>
+                      )}
+                      {validationReport.warningCount > 0 && (
+                        <span className="rounded-lg bg-amber-500 px-2 py-0.5 text-white">
+                          {validationReport.warningCount} Peringatan
+                        </span>
+                      )}
+                      {validationReport.errorCount === 0 && validationReport.warningCount === 0 && (
+                        <span className="rounded-lg bg-emerald-700 px-2 py-0.5 text-white">
+                          0 Error
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {validationReport.issues.length > 0 && (
+                    <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
+                      {validationReport.issues.map((issue) => (
+                        <div
+                          key={issue.id}
+                          className={`flex flex-wrap items-start justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                            issue.severity === 'error'
+                              ? 'border-red-200 bg-white/85 text-red-950'
+                              : 'border-amber-200 bg-white/85 text-amber-950'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                                  issue.severity === 'error'
+                                    ? 'bg-red-100 text-red-800 border border-red-200'
+                                    : 'bg-amber-100 text-amber-800 border border-amber-200'
+                                }`}
+                              >
+                                {issue.severity === 'error' ? 'Error' : 'Peringatan'}
+                              </span>
+                              <span className="inline-flex items-center rounded-md bg-slate-900 px-2 py-0.5 font-mono-tabular text-[11px] font-bold text-white">
+                                Baris {issue.lineNumber}
+                              </span>
+                              {issue.questionNumber !== undefined && (
+                                <span className="inline-flex items-center rounded-md bg-slate-100 px-1.5 py-0.5 font-mono-tabular text-[10px] font-semibold text-slate-700 border border-slate-200">
+                                  Soal #{issue.questionNumber}
+                                </span>
+                              )}
+                              {issue.sheetName && (
+                                <span className="inline-flex items-center rounded-md bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-800 border border-sky-200">
+                                  Sheet: {issue.sheetName}
+                                </span>
+                              )}
+                              <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                · {issue.field}
+                              </span>
+                            </div>
+                            <p className="text-xs leading-relaxed text-slate-800">{issue.message}</p>
+                            {issue.snippet && (
+                              <p className="truncate rounded-md bg-slate-100/90 px-2 py-0.5 font-mono text-[11px] text-slate-600">
+                                {issue.snippet}
+                              </p>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleFocusValidationIssue(issue)}
+                            className="btn-press shrink-0 rounded-lg border border-slate-300/80 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                          >
+                            Sorot Baris {issue.lineNumber}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
             <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
               <input
@@ -1314,6 +1662,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
                 type="button"
                 onClick={() => {
                   setDrafts([]);
+                  setValidationReport(null);
                   setSuccessMsg(null);
                   setErrorMsg(null);
                 }}

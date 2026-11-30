@@ -235,13 +235,13 @@ self.addEventListener('activate', (event) => {
             buildHash: APP_BUILD_HASH,
           });
 
-          // If a legacy installed PWA runs ancient cached JS that ignores SW_ACTIVATED,
-          // it won't answer PING_CLIENT_VERSION with APP_BUILD_HASH -> force navigate to bustUrl.
+          // If an installed PWA runs an outdated cached bundle (different hash) or ignores PING_CLIENT_VERSION,
+          // force-navigate to bustUrl so the UI immediately loads the fresh build.
           if (client.url.includes('_pwa_v=')) return;
           const clientHash = await pingWindowClientVersion(client);
           if (clientHash === APP_BUILD_HASH) return;
 
-          if (hadStaleCaches && !clientHash) {
+          if (Boolean(clientHash) || hadStaleCaches) {
             try {
               const target = new URL(client.url);
               target.searchParams.set('_pwa_v', APP_BUILD_HASH);

@@ -18,8 +18,311 @@ interface ConsolidatedAnswerInfo {
 }
 
 /**
- * Mem-parse HTML dari Microsoft Word / Mammoth / Google Docs / PDF / Teks biasa menjadi
- * butir soal terstruktur 100% gratis tanpa batas kuota API, sambil mempertahankan
+ * Parses RFC-4180 CSV/TSV text (auto-detecting `,`, `;`, or `\t` delimiter and stripping UTF-8 BOM)
+ * into a 2D array of trimmed cells, including quoted multiline fields and `""` escapes.
+ */
+export function parseCsvTextToRows(rawCsv: string): string[][] {
+  const input = String(rawCsv || '').replace(/^\uFEFF/, '');
+  if (!input.trim()) return [];
+
+  // Auto-detect delimiter from the first up to 5 non-empty lines outside quotes
+  const sampleLines = input.split(/\r?\n/).filter((l) => l.trim()).slice(0, 5);
+  const delimiters = [',', ';', '\t'] as const;
+  let bestDelimiter = ',';
+  let bestScore = -1;
+
+  for (const delim of delimiters) {
+    let counts: number[] = [];
+    for (const line of sampleLines) {
+      let inQuotes = false;
+      let cols = 1;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') {
+          if (inQuotes && line[i + 1] === '"') {
+            i++;
+          } else {
+            inQuotes = !inQuotes;
+          }
+        } else if (!inQuotes && ch === delim) {
+          cols++;
+        }
+      }
+      counts.push(cols);
+    }
+    const minCols = Math.min(...counts);
+    const maxCols = Math.max(...counts);
+    if (maxCols >= 2) {
+      const consistencyBonus = minCols === maxCols ? 10 : 0;
+      const score = maxCols + minCols + consistencyBonus;
+      if (score > bestScore) {
+        bestScore = score;
+        bestDelimiter = delim;
+      }
+    }
+  }
+
+  const rows: string[][] = [];
+  let currentRow: string[] = [];
+  let currentCell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (input[i + 1] === '"') {
+          currentCell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        currentCell += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === bestDelimiter) {
+      currentRow.push(currentCell.trim());
+      currentCell = '';
+    } else if (ch === '\r') {
+      if (input[i + 1] === '\n') i++;
+      currentRow.push(currentCell.trim());
+      if (currentRow.some(Boolean)) rows.push(currentRow);
+      currentRow = [];
+      currentCell = '';
+    } else if (ch === '\n') {
+      currentRow.push(currentCell.trim());
+      if (currentRow.some(Boolean)) rows.push(currentRow);
+      currentRow = [];
+      currentCell = '';
+    } else {
+      currentCell += ch;
+    }
+  }
+
+  currentRow.push(currentCell.trim());
+  if (currentRow.some(Boolean)) rows.push(currentRow);
+
+  return rows;
+}
+
+interface QuestionBankColumnMap {
+  headerRowIdx: number;
+  pertanyaanCol: number;
+  tipeCol: number;
+  opsiCols: number[]; // indices for A..E (-1 if absent)
+  kunciCol: number;
+  bobotCol: number;
+  pembahasanCol: number;
+}
+
+function detectQuestionBankHeaderMap(rows: string[][]): QuestionBankColumnMap | null {
+  const maxHeaderSearch = Math.min(rows.length, 4);
+  for (let r = 0; r < maxHeaderSearch; r++) {
+    const cells = rows[r].map((c) =>
+      String(c || '')
+        .toLowerCase()
+        .replace(/[_-]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    );
+    if (cells.length < 2) continue;
+
+    let pertanyaanCol = -1;
+    let tipeCol = -1;
+    let kunciCol = -1;
+    let bobotCol = -1;
+    let pembahasanCol = -1;
+    const opsiCols = [-1, -1, -1, -1, -1];
+
+    cells.forEach((cell, idx) => {
+      if (!cell) return;
+      if (
+        pertanyaanCol === -1 &&
+        /^(?:pertanyaan|soal|butir\s+soal|teks\s+soal|question|isi\s+soal)$/i.test(cell)
+      ) {
+        pertanyaanCol = idx;
+      } else if (tipeCol === -1 && /^(?:tipe|tipe\s+soal|jenis|jenis\s+soal|type)$/i.test(cell)) {
+        tipeCol = idx;
+      } else if (
+        kunciCol === -1 &&
+        /^(?:kunci|kunci\s+jawaban|jawaban|jawaban\s+benar|answer(?:\s+key)?|key)$/i.test(cell)
+      ) {
+        kunciCol = idx;
+      } else if (bobotCol === -1 && /^(?:bobot|bobot\s+nilai|skor|poin|score|weight)$/i.test(cell)) {
+        bobotCol = idx;
+      } else if (
+        pembahasanCol === -1 &&
+        /^(?:pembahasan|penjelasan|keterangan|explanation)$/i.test(cell)
+      ) {
+        pembahasanCol = idx;
+      } else {
+        const optMatch = cell.match(/^(?:opsi|pilihan|jawaban|option)?\s*([a-e])$/i);
+        if (optMatch) {
+          const optIdx = optMatch[1].toUpperCase().charCodeAt(0) - 65;
+          if (optIdx >= 0 && optIdx < 5 && opsiCols[optIdx] === -1) {
+            opsiCols[optIdx] = idx;
+          }
+        }
+      }
+    });
+
+    const hasAnyOpsi = opsiCols.some((c) => c !== -1);
+    if (pertanyaanCol !== -1 && (hasAnyOpsi || kunciCol !== -1)) {
+      return {
+        headerRowIdx: r,
+        pertanyaanCol,
+        tipeCol,
+        opsiCols,
+        kunciCol,
+        bobotCol,
+        pembahasanCol,
+      };
+    }
+  }
+  return null;
+}
+
+function normalizeTabularQuestionType(rawType: string): QuestionType | null {
+  const upper = String(rawType || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, '_');
+  if (!upper) return null;
+  if (upper.includes('KOMPLEKS') || upper === 'PGK') return 'PG_KOMPLEKS';
+  if (upper.includes('BENAR') || upper.includes('SALAH') || upper === 'BS' || upper === 'TRUE_FALSE') {
+    return 'BENAR_SALAH';
+  }
+  if (upper.includes('ESAI') || upper.includes('ESSAY') || upper.includes('URAIAN')) return 'ESAI';
+  if (upper === 'PG' || upper.includes('PILIHAN_GANDA')) return 'PG';
+  return null;
+}
+
+/**
+ * Converts structured CSV/Excel question-bank rows (with Pertanyaan, Opsi A..E, Kunci Jawaban,
+ * Tipe, Bobot, Pembahasan headers) directly into validated `ParsedQuestionDraft[]`.
+ */
+export function parseRowsToQuestionDrafts(rows: string[][]): ParsedQuestionDraft[] {
+  if (!Array.isArray(rows) || rows.length < 2) return [];
+  const colMap = detectQuestionBankHeaderMap(rows);
+  if (!colMap) return [];
+
+  const drafts: ParsedQuestionDraft[] = [];
+
+  for (let r = colMap.headerRowIdx + 1; r < rows.length; r++) {
+    const row = rows[r];
+    if (!row || !row.some(Boolean)) continue;
+
+    const rawPertanyaan = String(row[colMap.pertanyaanCol] || '').trim();
+    if (!rawPertanyaan) continue;
+
+    const rawType = colMap.tipeCol !== -1 ? String(row[colMap.tipeCol] || '') : '';
+    const explicitType = normalizeTabularQuestionType(rawType);
+    const rawKey = colMap.kunciCol !== -1 ? String(row[colMap.kunciCol] || '').trim() : '';
+    const rawBobot = colMap.bobotCol !== -1 ? Number(String(row[colMap.bobotCol] || '').trim()) : NaN;
+    const pembahasan =
+      colMap.pembahasanCol !== -1 ? String(row[colMap.pembahasanCol] || '').trim() || undefined : undefined;
+
+    const rawOpsi = colMap.opsiCols
+      .map((colIdx) => (colIdx !== -1 ? String(row[colIdx] || '').trim() : ''))
+      .map((opt) => opt.replace(/^\(?[A-Ea-e][\.\)\]]\s+/, '').trim())
+      .filter(Boolean);
+
+    const parsedKeyLetters = extractOptionLettersFromKey(rawKey, rawOpsi.length || 5);
+    let tipe: QuestionType = explicitType || 'PG';
+    if (!explicitType) {
+      if (rawOpsi.length === 0) {
+        tipe = /^(?:benar|salah|true|false)$/i.test(rawKey) ? 'BENAR_SALAH' : 'ESAI';
+      } else if (parsedKeyLetters.length > 1) {
+        tipe = 'PG_KOMPLEKS';
+      } else {
+        tipe = 'PG';
+      }
+    }
+
+    let finalOpsi = rawOpsi;
+    let kunciJawaban: string[] = [];
+    if (tipe === 'BENAR_SALAH') {
+      finalOpsi = ['Benar', 'Salah'];
+      kunciJawaban = /(?:salah|false|\bB\b)/i.test(rawKey) && !/benar|true/i.test(rawKey) ? ['Salah'] : ['Benar'];
+    } else if (tipe === 'ESAI') {
+      finalOpsi = [];
+      kunciJawaban = rawKey ? [rawKey] : [];
+    } else if (tipe === 'PG_KOMPLEKS') {
+      kunciJawaban =
+        parsedKeyLetters.length >= 2
+          ? parsedKeyLetters
+          : parsedKeyLetters.length === 1 && finalOpsi.length >= 2
+            ? [parsedKeyLetters[0], parsedKeyLetters[0] === 'A' ? 'B' : 'A']
+            : finalOpsi.length >= 2
+              ? ['A', 'B']
+              : ['A'];
+    } else {
+      kunciJawaban = parsedKeyLetters.length > 0 ? [parsedKeyLetters[0]] : ['A'];
+    }
+
+    const pertanyaanLines = rawPertanyaan
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => `<p>${escapeHtml(line)}</p>`)
+      .join('\n');
+    const pertanyaanHtml = pertanyaanLines || `<p>${escapeHtml(rawPertanyaan)}</p>`;
+    const bobot =
+      Number.isFinite(rawBobot) && rawBobot >= 1 && rawBobot <= 100
+        ? Math.round(rawBobot)
+        : tipe === 'ESAI'
+          ? 20
+          : tipe === 'PG_KOMPLEKS'
+            ? 15
+            : 10;
+
+    const cognitive = detectCognitiveLevel(pertanyaanHtml, tipe);
+    const kesulitan: 'Mudah' | 'Sedang' | 'Sulit' =
+      cognitive === 'HOTS (C4-C6)' ? 'Sulit' : cognitive === 'MOTS (C3)' ? 'Sedang' : 'Mudah';
+
+    drafts.push({
+      tipe,
+      pertanyaanHtml,
+      opsi: finalOpsi,
+      kunciJawaban,
+      bobot,
+      kesulitan,
+      ...(pembahasan ? { pembahasan } : {}),
+    });
+  }
+
+  return drafts;
+}
+
+function parseQuestionBankTablesFromHtml(html: string): ParsedQuestionDraft[] {
+  const tableMatches = Array.from(html.matchAll(/<table\b[^>]*>[\s\S]*?<\/table>/gi));
+  if (tableMatches.length === 0) return [];
+
+  const collected: ParsedQuestionDraft[] = [];
+  for (const tblMatch of tableMatches) {
+    const trMatches = Array.from(tblMatch[0].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi));
+    if (trMatches.length < 2) continue;
+    const rows = trMatches.map((tr) =>
+      Array.from(tr[1].matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)).map((cell) =>
+        stripTagsToText(cell[1])
+      )
+    );
+    const parsedFromTable = parseRowsToQuestionDrafts(rows);
+    if (parsedFromTable.length > 0) {
+      collected.push(...parsedFromTable);
+    }
+  }
+  return collected;
+}
+
+/**
+ * Mem-parse HTML dari Microsoft Word / Mammoth / Google Docs / PDF / CSV / Excel / Teks biasa
+ * menjadi butir soal terstruktur 100% gratis tanpa batas kuota API, sambil mempertahankan
  * tag <table>, <img>, <b>, <i>, aksara Arab, bacaan stimulus lintas nomor, serta
  * daftar kunci jawaban terpisah di bagian akhir dokumen.
  */
@@ -28,6 +331,24 @@ export function parseRichHtmlQuestions(rawInput: string): ParsedQuestionDraft[] 
   if (!trimmed) return [];
 
   const hasHtmlTags = /<(table|p|div|br|img|ol|ul|tr|td|strong|b|li)\b/i.test(trimmed);
+
+  // Fast-path #1: Structured CSV/Excel HTML table exported/uploaded via Spreadsheet import
+  if (hasHtmlTags && /<table\b/i.test(trimmed)) {
+    const tableBankDrafts = parseQuestionBankTablesFromHtml(trimmed);
+    if (tableBankDrafts.length > 0) {
+      return tableBankDrafts;
+    }
+  }
+
+  // Fast-path #2: Raw CSV / TSV text pasted directly
+  if (!hasHtmlTags) {
+    const csvRows = parseCsvTextToRows(trimmed);
+    const csvBankDrafts = parseRowsToQuestionDrafts(csvRows);
+    if (csvBankDrafts.length > 0) {
+      return csvBankDrafts;
+    }
+  }
+
   let html = trimmed;
   if (!hasHtmlTags) {
     html = trimmed
@@ -50,12 +371,26 @@ export function parseRichHtmlQuestions(rawInput: string): ParsedQuestionDraft[] 
   const rawSegments = splitOutsideTables(htmlWithoutStandaloneStimuli);
   const mergedSegments = mergeInnerStatementSegments(rawSegments);
 
+  const qNumRegex = /^\s*(?:<(?:p|div|strong|b)[^>]*>\s*)*(?:\(?(\d{1,3})[\.\)]|Soal\s+(?:No\.?\s*)?(\d{1,3}))/i;
+  const hasAnyLaterNumberedSegment = mergedSegments.slice(1).some((s) => qNumRegex.test(s));
+
   const drafts: ParsedQuestionDraft[] = [];
 
   for (let i = 0; i < mergedSegments.length; i++) {
     const seg = mergedSegments[i];
-    const qNumMatch = seg.match(/^\s*(?:<(?:p|div|strong|b)[^>]*>\s*)*(?:\(?(\d{1,3})[\.\)]|Soal\s+(?:No\.?\s*)?(\d{1,3}))/i);
-    const qNum = qNumMatch ? Number(qNumMatch[1] || qNumMatch[2]) : i + 1;
+    const qNumMatch = seg.match(qNumRegex);
+
+    // Skip document cover title / instruction preamble before question 1 when later segments are numbered
+    if (i === 0 && !qNumMatch && hasAnyLaterNumberedSegment) {
+      const segPlain = stripTagsToText(seg);
+      const hasOptions = segmentContainsOptions(seg, segPlain);
+      const hasKeyLine = /(?:Kunci(?:\s+Jawaban)?|Jawaban)\s*[:=]/i.test(segPlain);
+      if (!hasOptions && !hasKeyLine) {
+        continue;
+      }
+    }
+
+    const qNum = qNumMatch ? Number(qNumMatch[1] || qNumMatch[2]) : drafts.length + 1;
 
     const consolidated = answerMap.get(qNum);
     const sharedStimulus = stimulusMap.get(qNum);
@@ -259,14 +594,27 @@ function extractConsolidatedAnswerKeys(html: string): {
     return { cleanedHtml: html, answerMap };
   }
 
-  // Only treat as a consolidated key block if the line is a heading/short intro (not inline inside one question)
+  // Check whether this heading is a genuine standalone consolidated section vs an inline Esai key
   const blockStart = findBlockBoundaryStart(html, lastMatch.index);
   const trailingSlice = html.slice(blockStart);
   const trailingPlain = stripTagsToText(trailingSlice);
+  const firstTrailingLine = trailingPlain.split(/\r?\n/)[0]?.trim() || '';
+  const headingHasInlinePayload = /^(?:KUNCI\s+JAWABAN|PEMBAHASAN\s*(?:&|DAN)\s*KUNCI|ANSWER\s+KEY)\s*[:=]\s*\S+/i.test(
+    firstTrailingLine
+  );
 
   const keyEntries = parseConsolidatedKeyText(trailingPlain);
   if (keyEntries.size < 2) {
     return { cleanedHtml: html, answerMap };
+  }
+
+  if (headingHasInlinePayload) {
+    const shortObjectiveKeysCount = Array.from(keyEntries.values()).filter((v) =>
+      /^(?:[A-E](?:\s*[,/&]\s*[A-E])*|Benar|Salah|True|False)$/i.test(v.rawKey.trim())
+    ).length;
+    if (shortObjectiveKeysCount < 2) {
+      return { cleanedHtml: html, answerMap };
+    }
   }
 
   for (const [num, info] of keyEntries.entries()) {
@@ -584,13 +932,24 @@ function parseSingleQuestionSegment(
   }
 
   let explicitType: QuestionType | null = null;
-  if (/\b(?:PG\s*Kompleks|Pilihan\s*Ganda\s*Kompleks)\b/i.test(plain)) {
-    explicitType = 'PG_KOMPLEKS';
-  } else if (/\b(?:Benar\s*\/\s*Salah|Benar\s*-\s*Salah|True\s*\/\s*False)\b/i.test(plain)) {
-    explicitType = 'BENAR_SALAH';
-  } else if (/\b(?:Esai|Uraian)\b/i.test(plain)) {
-    explicitType = 'ESAI';
+  const tipeLineMatch = plain.match(/\bTipe(?:\s+Soal)?\s*[:=]\s*([^\n]+)/i);
+  if (tipeLineMatch) {
+    explicitType = normalizeTabularQuestionType(tipeLineMatch[1]);
   }
+  if (!explicitType) {
+    if (/\b(?:PG[\s_-]*Kompleks|Pilihan\s*Ganda\s*Kompleks)\b/i.test(plain)) {
+      explicitType = 'PG_KOMPLEKS';
+    } else if (/\b(?:Benar[\s_\/-]*Salah|True[\s_\/-]*False)\b/i.test(plain)) {
+      explicitType = 'BENAR_SALAH';
+    } else if (/\b(?:Esai|Uraian)\b/i.test(plain)) {
+      explicitType = 'ESAI';
+    }
+  }
+
+  const bobotMatch = plain.match(/\bBobot(?:\s+Nilai)?\s*[:=]\s*(\d{1,3})\b/i);
+  const explicitBobot = bobotMatch
+    ? Math.max(1, Math.min(100, Number(bobotMatch[1])))
+    : null;
 
   // Strip leading question marker: "1. ", "(1) ", "1) ", "Soal 1: "
   let bodyHtml = segmentHtml.replace(
@@ -598,13 +957,13 @@ function parseSingleQuestionSegment(
     '$1'
   );
 
-  // Strip Kunci / Pembahasan / Tipe lines from body HTML
+  // Strip Kunci / Pembahasan / Tipe / Bobot lines from body HTML (even when wrapped in <strong>/<em>/<span>)
   bodyHtml = bodyHtml
     .replace(
-      /<(?:p|div|li)[^>]*>\s*(?:Kunci(?:\s+Jawaban)?|Jawaban|Tipe|Pembahasan|Penjelasan)\s*[:=][^<]*<\/(?:p|div|li)>/gi,
+      /<(p|div|li)\b[^>]*>\s*(?:<(?:strong|b|em|i|u|span)\b[^>]*>\s*)*(?:Kunci(?:\s+Jawaban)?|Jawaban|Tipe(?:\s+Soal)?|Bobot(?:\s+Nilai)?|Pembahasan|Penjelasan)\s*[:=][\s\S]*?<\/\1>/gi,
       ''
     )
-    .replace(/(?:Kunci(?:\s+Jawaban)?|Jawaban|Tipe|Pembahasan|Penjelasan)\s*[:=][^\n<]+/gi, '');
+    .replace(/(?:Kunci(?:\s+Jawaban)?|Jawaban|Tipe(?:\s+Soal)?|Bobot(?:\s+Nilai)?|Pembahasan|Penjelasan)\s*[:=][^\n<]+/gi, '');
 
   // Extract options from layout tables first (if present)
   const { htmlWithoutOptionTables, tableOptions } = extractOptionsFromLayoutTables(bodyHtml);
@@ -680,7 +1039,8 @@ function parseSingleQuestionSegment(
   }
 
   const trimmedBody = bodyHtml
-    .replace(/<(p|div)[^>]*>\s*(?:&nbsp;|\s|<br\s*\/?>)*<\/\1>/gi, '')
+    .replace(/<(strong|b|em|i|u|span)\b[^>]*>\s*(?:&nbsp;|\s|<br\s*\/?>)*<\/\1>/gi, '')
+    .replace(/<(p|div)\b[^>]*>\s*(?:&nbsp;|\s|<br\s*\/?>)*<\/\1>/gi, '')
     .trim();
   const stemHtml = trimmedBody || `<p>${escapeHtml(plain)}</p>`;
   const combinedHtml = sharedStimulusHtml
@@ -699,7 +1059,7 @@ function parseSingleQuestionSegment(
     pertanyaanHtml: finalPertanyaanHtml,
     opsi: finalOpsi,
     kunciJawaban,
-    bobot: tipe === 'ESAI' ? 20 : tipe === 'PG_KOMPLEKS' ? 15 : 10,
+    bobot: explicitBobot ?? (tipe === 'ESAI' ? 20 : tipe === 'PG_KOMPLEKS' ? 15 : 10),
     kesulitan,
     ...(pembahasan ? { pembahasan } : {}),
   };

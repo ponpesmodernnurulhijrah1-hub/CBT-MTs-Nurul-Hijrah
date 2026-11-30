@@ -265,6 +265,83 @@ export function shouldTriggerAppUpdate(params: {
   return versionChanged || buildChanged;
 }
 
+export interface RemotePulseUpdateResolution {
+  shouldUpdate: boolean;
+  effectiveVersion: string;
+  effectiveBuildHash: string | undefined;
+}
+
+/**
+ * Resolves the authoritative update target when Firestore `cbt_sync_pulse` reports a release
+ * while the HTTP server manifest may be unreachable or stale-cached by an older PWA shell.
+ * Ensures installed PWAs propagate newer releases immediately without downgrading newer clients.
+ */
+export function resolveRemotePulseUpdateTarget(params: {
+  clientVersion: string;
+  clientBuildHash: string;
+  pulseVersion?: string | null;
+  pulseBuildHash?: string | null;
+  manifestVersion?: string | null;
+  manifestBuildHash?: string | null;
+  alreadyReloadedTarget?: string | null;
+  alreadyReloadedBuildId?: string | null;
+  versionReloadAttempts?: number;
+  lastReloadAttemptAtMs?: number | null;
+  nowMs?: number;
+  maxAttempts?: number;
+  retryCooldownMs?: number;
+}): RemotePulseUpdateResolution {
+  const clientVer = (params.clientVersion || '').trim();
+  const clientHash = (params.clientBuildHash || '').trim();
+  const pulseVer = (params.pulseVersion || '').trim();
+  const pulseHash = (params.pulseBuildHash || '').trim();
+  const manifestVer = (params.manifestVersion || '').trim();
+  const manifestHash = (params.manifestBuildHash || '').trim();
+
+  const effectiveVersion = resolveMonotonicPulseVersion(
+    manifestVer || clientVer,
+    pulseVer || undefined
+  );
+
+  let effectiveBuildHash: string | undefined;
+  if (manifestVer && (!pulseVer || !isNewerAppVersion(pulseVer, manifestVer))) {
+    effectiveBuildHash = manifestHash || pulseHash || undefined;
+  } else {
+    effectiveBuildHash = pulseHash || manifestHash || undefined;
+  }
+
+  // When manifest is unreachable/stale and pulse only bumped version without a buildHash,
+  // avoid passing a stale manifest hash from an older version.
+  if (
+    effectiveVersion &&
+    manifestVer &&
+    isNewerAppVersion(effectiveVersion, manifestVer) &&
+    effectiveBuildHash === manifestHash
+  ) {
+    effectiveBuildHash = pulseHash || undefined;
+  }
+
+  const shouldUpdate = shouldTriggerAppUpdate({
+    clientVersion: clientVer,
+    serverVersion: effectiveVersion,
+    alreadyReloadedTarget: params.alreadyReloadedTarget,
+    clientBuildHash: clientHash,
+    serverBuildHash: effectiveBuildHash,
+    alreadyReloadedBuildId: params.alreadyReloadedBuildId,
+    versionReloadAttempts: params.versionReloadAttempts,
+    lastReloadAttemptAtMs: params.lastReloadAttemptAtMs,
+    nowMs: params.nowMs,
+    maxAttempts: params.maxAttempts ?? 3,
+    retryCooldownMs: params.retryCooldownMs ?? 6_000,
+  });
+
+  return {
+    shouldUpdate,
+    effectiveVersion,
+    effectiveBuildHash,
+  };
+}
+
 /**
  * Guards Service Worker update reloads so they only run in production builds
  * and never repeat within a cooldown window.

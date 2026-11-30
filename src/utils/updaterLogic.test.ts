@@ -8,6 +8,7 @@ import {
   isNewerAppVersion,
   migrateLegacyStorageSchema,
   resolveMonotonicPulseVersion,
+  resolveRemotePulseUpdateTarget,
   shouldPurgeCacheName,
   shouldReloadForServiceWorkerUpdate,
   shouldSoftReloadFromSwHeartbeat,
@@ -293,4 +294,43 @@ test('shouldSoftReloadFromSwHeartbeat triggers soft reload only on hash/newer ve
     }),
     true
   );
+});
+
+test('resolveRemotePulseUpdateTarget triggers installed PWA update even when HTTP manifest is stale or unreachable', () => {
+  // 1. Stale PWA on v18 receives Firestore pulse v19 while /version.json still returns stale v18 cache
+  const staleManifestRes = resolveRemotePulseUpdateTarget({
+    clientVersion: '2026.11.24-v18',
+    clientBuildHash: 'old_hash_v18',
+    pulseVersion: '2026.11.30-v19',
+    pulseBuildHash: 'new_hash_v19',
+    manifestVersion: '2026.11.24-v18',
+    manifestBuildHash: 'old_hash_v18',
+  });
+  assert.equal(staleManifestRes.shouldUpdate, true);
+  assert.equal(staleManifestRes.effectiveVersion, '2026.11.30-v19');
+  assert.equal(staleManifestRes.effectiveBuildHash, 'new_hash_v19');
+
+  // 2. Unreachable HTTP manifest (null) still updates via Firestore pulse v19
+  const unreachableRes = resolveRemotePulseUpdateTarget({
+    clientVersion: '2026.11.24-v18',
+    clientBuildHash: 'old_hash_v18',
+    pulseVersion: '2026.11.30-v19',
+    pulseBuildHash: 'new_hash_v19',
+    manifestVersion: null,
+    manifestBuildHash: null,
+  });
+  assert.equal(unreachableRes.shouldUpdate, true);
+  assert.equal(unreachableRes.effectiveVersion, '2026.11.30-v19');
+
+  // 3. Newer client v19 never downgrades to an older v18 Firestore pulse
+  const noDowngradeRes = resolveRemotePulseUpdateTarget({
+    clientVersion: '2026.11.30-v19',
+    clientBuildHash: 'new_hash_v19',
+    pulseVersion: '2026.11.24-v18',
+    pulseBuildHash: 'old_hash_v18',
+    manifestVersion: '2026.11.30-v19',
+    manifestBuildHash: 'new_hash_v19',
+  });
+  assert.equal(noDowngradeRes.shouldUpdate, false);
+  assert.equal(noDowngradeRes.effectiveVersion, '2026.11.30-v19');
 });

@@ -11,6 +11,7 @@ import {
   diagnoseVersionSync,
   isNewerAppVersion,
   migrateLegacyStorageSchema,
+  resolveRemotePulseUpdateTarget,
   shouldPurgeCacheName,
   shouldReloadForServiceWorkerUpdate,
   shouldTriggerAppUpdate,
@@ -359,24 +360,30 @@ export function useAppUpdater(
       return;
     }
 
-    // If pulse announces a different version/hash, check authoritative server manifest right away
+    // If pulse announces a different version/hash, check authoritative server manifest right away,
+    // and fall back cleanly to the newer Firestore pulse release if the HTTP manifest is unreachable or stale-cached.
     let cancelled = false;
     void fetchServerVersionManifest().then((manifest) => {
-      if (cancelled || hasTriggeredRef.current || !manifest) return;
-      const authVer = (manifest.payload.version || '').trim();
-      const authHash = (manifest.payload.buildHash || manifest.payload.buildId || '').trim();
-      setServerManifest({
-        version: authVer || null,
-        buildHash: authHash || null,
-        buildId: (manifest.payload.buildId || authHash || '').trim() || null,
-        schemaVersion:
-          typeof manifest.payload.schemaVersion === 'number'
-            ? manifest.payload.schemaVersion
-            : null,
-        source: manifest.source,
-        checkedAt: new Date().toISOString(),
-        error: null,
-      });
+      if (cancelled || hasTriggeredRef.current) return;
+      const authVer = manifest ? (manifest.payload.version || '').trim() : '';
+      const authHash = manifest
+        ? (manifest.payload.buildHash || manifest.payload.buildId || '').trim()
+        : '';
+
+      if (manifest) {
+        setServerManifest({
+          version: authVer || null,
+          buildHash: authHash || null,
+          buildId: (manifest.payload.buildId || authHash || '').trim() || null,
+          schemaVersion:
+            typeof manifest.payload.schemaVersion === 'number'
+              ? manifest.payload.schemaVersion
+              : null,
+          source: manifest.source,
+          checkedAt: new Date().toISOString(),
+          error: null,
+        });
+      }
 
       let alreadyReloadedTarget: string | null = null;
       let alreadyReloadedBuildId: string | null = null;
@@ -387,27 +394,44 @@ export function useAppUpdater(
         // Ignore
       }
       const attempts = readReloadAttempts();
-      const attemptKey = authHash ? `${authVer}:${authHash}` : authVer;
 
-      if (
-        shouldTriggerAppUpdate({
-          clientVersion: APP_VERSION,
-          serverVersion: authVer || serverVersionKnown || APP_VERSION,
-          alreadyReloadedTarget,
-          clientBuildHash: APP_BUILD_HASH,
-          serverBuildHash: authHash,
-          alreadyReloadedBuildId,
-          versionReloadAttempts:
-            attempts && attempts.version === attemptKey ? attempts.count : undefined,
-          lastReloadAttemptAtMs:
-            attempts && attempts.version === attemptKey ? attempts.atMs : undefined,
-          maxAttempts: 3,
-          retryCooldownMs: 6_000,
-        })
-      ) {
+      const resolution = resolveRemotePulseUpdateTarget({
+        clientVersion: APP_VERSION,
+        clientBuildHash: APP_BUILD_HASH,
+        pulseVersion: serverVer,
+        pulseBuildHash: pulseHash,
+        manifestVersion: authVer || serverVersionKnown || null,
+        manifestBuildHash: authHash || serverHashKnown || null,
+        alreadyReloadedTarget,
+        alreadyReloadedBuildId,
+        versionReloadAttempts:
+          attempts &&
+          (attempts.version ===
+            (authHash
+              ? `${authVer}:${authHash}`
+              : pulseHash
+                ? `${serverVer}:${pulseHash}`
+                : serverVer || authVer))
+            ? attempts.count
+            : undefined,
+        lastReloadAttemptAtMs:
+          attempts &&
+          (attempts.version ===
+            (authHash
+              ? `${authVer}:${authHash}`
+              : pulseHash
+                ? `${serverVer}:${pulseHash}`
+                : serverVer || authVer))
+            ? attempts.atMs
+            : undefined,
+        maxAttempts: 3,
+        retryCooldownMs: 6_000,
+      });
+
+      if (resolution.shouldUpdate) {
         const target = {
-          version: authVer || APP_VERSION,
-          buildHash: authHash || undefined,
+          version: resolution.effectiveVersion || APP_VERSION,
+          buildHash: resolution.effectiveBuildHash,
           forceCacheBreak: true,
         };
         if (examActiveRef.current) {

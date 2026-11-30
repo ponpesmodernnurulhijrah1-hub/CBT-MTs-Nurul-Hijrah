@@ -12,9 +12,14 @@ import {
   Loader2,
   CheckSquare,
   Square,
+  Download,
 } from 'lucide-react';
 import type { Question, QuestionType } from '../types/cbt';
 import { getOptionLetter } from '../utils/examLogic';
+import {
+  downloadQuestionTemplateCsv,
+  downloadQuestionTemplateDocx,
+} from '../utils/questionTemplates';
 
 interface BankSoalPanelProps {
   questions: Question[];
@@ -544,6 +549,24 @@ export const BankSoalPanel: React.FC<BankSoalPanelProps> = ({
                 <span>Hapus Terpilih ({selectedIds.size})</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => downloadQuestionTemplateDocx(activeSubject, subjectQuestions)}
+              className="btn-press inline-flex items-center gap-1.5 rounded-xl border border-emerald-300/70 bg-white/75 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-white whitespace-nowrap shrink-0"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>{subjectQuestions.length > 0 ? 'Export Word (.docx)' : 'Format Word (.docx)'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => downloadQuestionTemplateCsv(activeSubject, subjectQuestions)}
+              className="btn-press inline-flex items-center gap-1.5 rounded-xl border border-sky-300/70 bg-white/75 px-3 py-2 text-xs font-semibold text-sky-900 hover:bg-white whitespace-nowrap shrink-0"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>{subjectQuestions.length > 0 ? 'Export CSV (.csv)' : 'Format CSV (.csv)'}</span>
+            </button>
 
             <button
               type="button"

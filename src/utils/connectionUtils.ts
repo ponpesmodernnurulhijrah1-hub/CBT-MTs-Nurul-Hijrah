@@ -649,7 +649,7 @@ export function formatAiConnectionError(
     return `Akses ke endpoint Gemini AI ditolak (HTTP ${status}). Muat ulang halaman untuk memperbarui sesi server.`;
   }
   if (status === 404 || status === 405) {
-    return `Endpoint AI (/api/gemini) tidak ditemukan di server (HTTP ${status}). Pastikan server aplikasi berjalan penuh.`;
+    return `Endpoint AI (/api/gemini) tidak ditemukan di server (HTTP ${status}). Pastikan server aplikasi berjalan penuh, atau gunakan Deteksi Cerdas Lokal (Offline) secara gratis.`;
   }
   if (status === 413) {
     return 'Ukuran dokumen/gambar dalam satu pengiriman terlalu besar (HTTP 413). Sistem akan mengecilkan ukuran otomatis atau kirim bertahap per halaman.';
