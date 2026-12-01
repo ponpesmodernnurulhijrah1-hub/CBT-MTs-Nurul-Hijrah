@@ -100,6 +100,15 @@
             if (sessionStorage.getItem(guardKey)) return;
             sessionStorage.setItem(guardKey, '1');
           } catch (e) {}
+          var cacheKey = targetHash || targetVersion || String(Date.now());
+          try {
+            var nextUrl = new URL(window.location.href);
+            if (nextUrl.searchParams.get('_pwa_v') !== cacheKey) {
+              nextUrl.searchParams.set('_pwa_v', cacheKey);
+              window.location.replace(nextUrl.toString());
+              return;
+            }
+          } catch (e) {}
           try {
             window.location.reload(true);
           } catch (e) {

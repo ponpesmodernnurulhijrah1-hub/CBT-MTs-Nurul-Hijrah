@@ -353,13 +353,13 @@ async function executeGeminiWithResilience(ai: GoogleGenAI, opts: ResilienceCall
   const litePlan = {
     model: 'gemini-3.1-flash-lite',
     retries: 1,
-    timeoutMs: 14_000,
+    timeoutMs: 24_000,
     thinkingLevel: opts.preferMinimalLite ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
   };
   const hydrogenPlan = {
     model: 'gemini-4-hydrogen',
     retries: 0,
-    timeoutMs: 14_000,
+    timeoutMs: 28_000,
     thinkingLevel: ThinkingLevel.LOW,
   };
 
@@ -380,8 +380,8 @@ async function executeGeminiWithResilience(ai: GoogleGenAI, opts: ResilienceCall
     const hasNextModel = pIdx < modelPlans.length - 1;
 
     for (let attempt = 0; attempt <= plan.retries; attempt++) {
-      // Keep total server latency strictly bounded under browser/proxy 35s thresholds
-      if (attempt > 0 && Date.now() - startedAt > 12_000) {
+      // Keep total server latency strictly bounded well within client/proxy request windows
+      if (attempt > 0 && Date.now() - startedAt > 18_000) {
         break;
       }
       try {
@@ -450,13 +450,21 @@ async function executeGeminiWithResilience(ai: GoogleGenAI, opts: ResilienceCall
           break;
         }
 
-        if (attempt < plan.retries && Date.now() - startedAt <= 12_000) {
+        const isTimeoutErr =
+          upperErr.includes('TIMEOUT') ||
+          upperErr.includes('DEADLINE_EXCEEDED') ||
+          upperErr.includes('ABORT');
+
+        if (!isTimeoutErr && attempt < plan.retries && Date.now() - startedAt <= 18_000) {
           console.info(
             `[Gemini] ${plan.model} percobaan ${attempt + 1} gagal (${errText}), mencoba ulang...`
           );
           await sleep(500 * Math.pow(2, attempt));
-        } else if (hasNextModel) {
-          console.info(`[Gemini] ${plan.model} gagal (${errText}), beralih ke model cadangan.`);
+        } else {
+          if (hasNextModel) {
+            console.info(`[Gemini] ${plan.model} gagal (${errText}), beralih ke model cadangan.`);
+          }
+          break;
         }
       }
     }
@@ -633,8 +641,8 @@ app.get('/api/gemini/health', sendGeminiStatus);
 
 // Server-side Smart AI Multimodal Question Parser (HTML/Word/PDF/Images + Chunking + Auto-Solve)
 app.post('/api/gemini/parse-questions', async (req, res) => {
-  req.setTimeout?.(65_000);
-  res.setTimeout?.(65_000);
+  req.setTimeout?.(95_000);
+  res.setTimeout?.(95_000);
   if (!enforceAiRateLimit(req, res, teacherAiRateLimiter)) return;
   try {
     const {
@@ -701,7 +709,7 @@ app.post('/api/gemini/parse-questions', async (req, res) => {
       return;
     }
 
-    const chunks = compactHtml ? chunkHtmlForAi(compactHtml, 4200) : [];
+    const chunks = compactHtml ? chunkHtmlForAi(compactHtml, 2400) : [];
     const formatHint =
       sourceFormat && sourceFormat !== 'auto'
         ? `Format sumber terdeteksi otomatis: ${String(sourceFormat).toUpperCase()}. `
@@ -751,7 +759,7 @@ ${chunks[0]}`,
         contents: hybridPrompt,
         systemInstruction,
         jsonSchema: QUESTION_ARRAY_SCHEMA,
-        preferMinimalLite: false,
+        preferMinimalLite: true,
       });
       primaryModelUsed = modelUsed;
       const parsedRaw = extractBalancedJsonArray(response.text ?? '[]');
@@ -833,7 +841,7 @@ Aturan:
               contents: visionPrompt,
               systemInstruction,
               jsonSchema: QUESTION_ARRAY_SCHEMA,
-              preferMinimalLite: false,
+              preferMinimalLite: true,
             });
             primaryModelUsed = modelUsed;
             const parsedRaw = extractBalancedJsonArray(response.text ?? '[]');
@@ -876,14 +884,17 @@ Aturan:
       ...(partialWarning ? { warning: partialWarning } : {}),
     });
   } catch (err) {
-    console.error('Gemini parse-questions error:', err instanceof Error ? err.message : err);
     const { status, code, message } = formatGeminiErrorMessage(err);
+    const logFn = status === 504 ? console.warn : console.error;
+    logFn('Gemini parse-questions error:', err instanceof Error ? err.message : err);
     res.status(status).json({ error: message, code });
   }
 });
 
 // Server-side AI Automatic Question Generator for Teachers & Super Admin
 app.post('/api/gemini/generate-questions', async (req, res) => {
+  req.setTimeout?.(95_000);
+  res.setTimeout?.(95_000);
   if (!enforceAiRateLimit(req, res, teacherAiRateLimiter)) return;
   try {
     const {
@@ -963,6 +974,8 @@ Aturan Penulisan Wajib:
 
 // Server-side AI Question Enhancer (Verify/Auto-Solve Keys, Upgrade to HOTS, or Polish Formatting)
 app.post('/api/gemini/enhance-questions', async (req, res) => {
+  req.setTimeout?.(95_000);
+  res.setTimeout?.(95_000);
   if (!enforceAiRateLimit(req, res, teacherAiRateLimiter)) return;
   try {
     const {
@@ -1004,7 +1017,7 @@ app.post('/api/gemini/enhance-questions', async (req, res) => {
         'Rapikan ejaan EYD bahasa Indonesia, tanda baca, format HTML (<sub>/<sup>/<table>), bersihkan opsi dari prefix ganda, dan pastikan kunciJawaban konsisten dengan tipe soal tanpa menghilangkan gambar (<img src="__CBT_IMG_...">).',
     };
 
-    const chunkSize = 12;
+    const chunkSize = 6;
     const enhancedAll: ParsedQuestionDraft[] = [];
     let lastModelUsed = '';
     let partialWarning: string | undefined;
@@ -1182,6 +1195,8 @@ const QUESTION_ANALYSIS_SCHEMA: Schema = {
 
 // Server-side Free-Tier AI Pedagogical Question Item Analyzer
 app.post('/api/gemini/analyze-questions', async (req, res) => {
+  req.setTimeout?.(95_000);
+  res.setTimeout?.(95_000);
   if (!enforceAiRateLimit(req, res, teacherAiRateLimiter)) return;
   try {
     const { mataPelajaran = 'Umum', items = [] } = req.body as {
@@ -1854,12 +1869,25 @@ export function injectQuery(url, queryToInject) {
 
     app.use((req, res, next) => {
       const p = req.path;
+      if (p === '/sw.js') {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+        const builtSwPath = path.resolve(__dirname, 'dist', 'sw.js');
+        if (fs.existsSync(builtSwPath)) {
+          res.sendFile(builtSwPath);
+          return;
+        }
+        res.status(404).send('// Service Worker only active in production build');
+        return;
+      }
       if (p === '/manifest.webmanifest') {
         res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
         res.setHeader('Cache-Control', 'no-cache, must-revalidate, max-age=0');
       } else if (p === '/' || p === '/index.html') {
         res.setHeader('Cache-Control', 'no-cache, must-revalidate, max-age=0');
-      } else if (p === '/sw.js' || p === '/dev-sw.js' || p === '/version.json') {
+      } else if (p === '/dev-sw.js' || p === '/version.json') {
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');

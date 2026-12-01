@@ -676,8 +676,8 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
         ? tokenizeDataImages(content)
         : { cleanedHtml: '', assets: {} as Record<string, string> };
       const compactHtml = hasTextOrHtml ? stripHtmlBoilerplateForAi(cleanedHtml) : '';
-      // Keep text chunks compact (~3,800 chars) and Vision requests 1 image per call so every API turn finishes rapidly without proxy timeouts
-      const textChunks = compactHtml ? chunkHtmlForAi(compactHtml, 3800) : [];
+      // Keep text chunks compact (~2,400 chars) and Vision requests 1 image per call so every API turn finishes rapidly without timeouts
+      const textChunks = compactHtml ? chunkHtmlForAi(compactHtml, 2400) : [];
       const queue: Array<{
         content: string;
         images: Array<{ mimeType: string; data: string }>;
@@ -720,9 +720,10 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
             mimeType: lastFileMeta?.mimeType,
           },
           {
-            timeoutMs: 38_000,
+            timeoutMs: 65_000,
             maxRetries: 2,
             baseDelayMs: 700,
+            retryOn504: false,
             onRetry: (attempt) => {
               setAiProgressText(
                 `Menyambung ulang bagian ${stepIndex + 1}/${queue.length} (percobaan ${attempt + 1})...`
@@ -839,7 +840,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
           sertakanTabel: genSertakanTabel,
         },
         {
-          timeoutMs: 38_000,
+          timeoutMs: 65_000,
           maxRetries: 2,
           baseDelayMs: 700,
         }
@@ -868,7 +869,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
     setErrorMsg(null);
     setSuccessMsg(null);
 
-    const batches = chunkArray(drafts, 6);
+    const batches = chunkArray(drafts, 5);
     const enhancedCollected: ParsedQuestionDraft[] = [];
     let partialWarn: string | null = null;
     let lastModel = 'gemini-3.1-flash-lite';
@@ -898,7 +899,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
             mataPelajaran: activeSubject,
           },
           {
-            timeoutMs: 36_000,
+            timeoutMs: 65_000,
             maxRetries: 2,
             baseDelayMs: 700,
           }

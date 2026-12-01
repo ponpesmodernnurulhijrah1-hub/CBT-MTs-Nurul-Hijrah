@@ -195,7 +195,7 @@ export function useLiquidSpecularGlobal(): void {
         }
       };
 
-      const timerId = window.setTimeout(cleanup, 620);
+      const timerId = window.setTimeout(cleanup, 700);
       rippleCleanups.add(cleanup);
       wave.addEventListener('animationend', cleanup, { once: true });
       layer.appendChild(wave);
@@ -396,7 +396,12 @@ export function useLiquidSpecularGlobal(): void {
               [
                 {
                   transform: `translate3d(${flip.dx}px, ${flip.dy}px, 0) scale3d(${flip.scaleX}, ${flip.scaleY}, 1)`,
-                  opacity: 0.72,
+                  opacity: 0.48,
+                },
+                {
+                  transform: 'scale3d(1.014, 1.014, 1)',
+                  opacity: 0.98,
+                  offset: 0.72,
                 },
                 {
                   transform: 'none',
@@ -405,7 +410,7 @@ export function useLiquidSpecularGlobal(): void {
               ],
               {
                 duration: profile.sharedMorphDurationMs,
-                easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+                easing: 'cubic-bezier(0.22, 1.22, 0.36, 1)',
                 fill: 'none',
               }
             );
@@ -463,7 +468,7 @@ export function useLiquidSpecularGlobal(): void {
  */
 export function useActiveMotionFlag(
   triggerKey: string | number,
-  fallbackDurationMs = 430
+  fallbackDurationMs = 540
 ): {
   motionActive: boolean;
   onAnimationEnd: (e: AnimationEvent<HTMLElement>) => void;
@@ -656,7 +661,7 @@ export function useLiquidMorphPill<T extends HTMLElement>(
           morphResetTimerRef.current = window.setTimeout(() => {
             morphResetTimerRef.current = null;
             setGeom((curr) => (curr.morphing ? { ...curr, morphing: false } : curr));
-          }, Math.min(340, tierProfile.morphDurationMs));
+          }, Math.min(390, tierProfile.morphDurationMs));
         }
 
         if (releaseMs > 0) {

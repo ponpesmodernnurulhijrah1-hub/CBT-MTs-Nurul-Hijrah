@@ -21,26 +21,10 @@ clientsClaim();
 cleanupOutdatedCaches();
 precacheAndRoute(self.__WB_MANIFEST || []);
 
-// Bypass Service Worker interception completely for all API endpoints, version manifest, and non-GET requests
-// so browser native fetch() executes directly with full streaming, credentials, and zero Workbox interference.
-self.addEventListener('fetch', (event) => {
-  try {
-    const req = event.request;
-    if (req.method !== 'GET') return;
-    const url = new URL(req.url);
-    if (url.origin === self.location.origin && (url.pathname.startsWith('/api/') || url.pathname === '/version.json')) {
-      return;
-    }
-  } catch {
-    return;
-  }
-});
-
-// Keep explicit NetworkOnly guard for GET /api/* and /version.json
+// Let /api/* bypass Service Worker completely (native browser fetch & SSE EventSource streaming).
+// Keep explicit NetworkOnly guard for static /version.json so old cached manifests are never served.
 registerRoute(
-  ({ url }) =>
-    url.origin === self.location.origin &&
-    (url.pathname.startsWith('/api/') || url.pathname === '/version.json'),
+  ({ url }) => url.origin === self.location.origin && url.pathname === '/version.json',
   new NetworkOnly(),
   'GET'
 );
@@ -236,18 +220,23 @@ self.addEventListener('activate', (event) => {
           });
 
           // If an installed PWA runs an outdated cached bundle (different hash) or ignores PING_CLIENT_VERSION,
-          // force-navigate to bustUrl so the UI immediately loads the fresh build.
+          // signal fallback FORCE_CLIENT_RELOAD and force-navigate to bustUrl so the UI loads the fresh build.
           if (client.url.includes('_pwa_v=')) return;
           const clientHash = await pingWindowClientVersion(client);
           if (clientHash === APP_BUILD_HASH) return;
 
           if (Boolean(clientHash) || hadStaleCaches) {
+            client.postMessage({
+              type: 'FORCE_CLIENT_RELOAD',
+              version: APP_VERSION,
+              buildHash: APP_BUILD_HASH,
+            });
             try {
               const target = new URL(client.url);
               target.searchParams.set('_pwa_v', APP_BUILD_HASH);
               await client.navigate(target.toString());
             } catch {
-              // Some platforms disallow navigate() on background tabs; reload happens on focus via NetworkFirst
+              // Page listener on FORCE_CLIENT_RELOAD handles reload if navigate() is disallowed
             }
           }
         })

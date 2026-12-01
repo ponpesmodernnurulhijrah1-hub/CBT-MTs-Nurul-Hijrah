@@ -12,12 +12,13 @@ import {
   isNewerAppVersion,
   migrateLegacyStorageSchema,
   resolveRemotePulseUpdateTarget,
+  resolveServerManifestCandidates,
   shouldPurgeCacheName,
   shouldReloadForServiceWorkerUpdate,
   shouldTriggerAppUpdate,
   type VersionSyncDiagnosis,
 } from '../utils/updaterLogic';
-import { fetchWithTimeout } from '../utils/connectionUtils';
+import { fetchWithTimeout, resolveAiEndpointUrls } from '../utils/connectionUtils';
 
 interface VersionPayload {
   version?: string;
@@ -139,47 +140,46 @@ async function clearAllStaleAppCaches(unregisterServiceWorkers: boolean): Promis
   }
 }
 
-async function fetchServerVersionManifest(): Promise<{
+export async function fetchServerVersionManifest(): Promise<{
   payload: VersionPayload;
   source: '/api/version' | '/version.json';
 } | null> {
   const cb = Date.now();
-  try {
-    const res = await fetchWithTimeout(
-      `/api/version?_cb=${cb}`,
-      {
-        cache: 'no-store',
-        headers: { 'Cache-Control': 'no-cache' },
-      },
-      5000
-    );
-    if (res.ok) {
-      const payload = (await res.json()) as VersionPayload;
-      if (payload && (payload.version || payload.buildHash || payload.buildId)) {
-        return { payload, source: '/api/version' };
-      }
-    }
-  } catch {
-    // Fallback to static /version.json
-  }
+  const sameOrigin = typeof window !== 'undefined' ? window.location?.origin || null : null;
+  const candidates = resolveServerManifestCandidates(
+    resolveAiEndpointUrls('/api/version'),
+    sameOrigin
+  );
 
-  try {
-    const fallbackRes = await fetchWithTimeout(
-      `/version.json?_cb=${cb}`,
-      {
-        cache: 'no-store',
-        headers: { 'Cache-Control': 'no-cache' },
-      },
-      5000
-    );
-    if (fallbackRes.ok) {
-      const payload = (await fallbackRes.json()) as VersionPayload;
-      if (payload && (payload.version || payload.buildHash || payload.buildId)) {
-        return { payload, source: '/version.json' };
+  for (const candidate of candidates) {
+    try {
+      const sep = candidate.url.includes('?') ? '&' : '?';
+      const res = await fetchWithTimeout(
+        `${candidate.url}${sep}_cb=${cb}`,
+        {
+          cache: 'no-store',
+          headers: { 'Cache-Control': 'no-cache' },
+        },
+        4500
+      );
+      if (!res.ok) continue;
+      const contentType = (res.headers?.get('content-type') || '').toLowerCase();
+      const rawText = await res.text();
+      const trimmed = rawText.trim();
+      if (
+        contentType.includes('text/html') ||
+        /^<!doctype\s+html/i.test(trimmed) ||
+        /^<html[\s>]/i.test(trimmed)
+      ) {
+        continue;
       }
+      const payload = JSON.parse(trimmed) as VersionPayload;
+      if (payload && (payload.version || payload.buildHash || payload.buildId)) {
+        return { payload, source: candidate.source };
+      }
+    } catch {
+      // Try next candidate
     }
-  } catch {
-    // Unreachable / offline
   }
 
   return null;
@@ -239,6 +239,7 @@ export function useAppUpdater(
     forceCacheBreak?: boolean;
   } | null>(null);
   const hasTriggeredRef = useRef(false);
+  const lastCheckedPulseRef = useRef<string>('');
   const bcRef = useRef<BroadcastChannel | null>(null);
   const reloadTimerRef = useRef<number | null>(null);
 
@@ -348,11 +349,13 @@ export function useAppUpdater(
       setLatestKnownVersion(serverVer);
     }
 
-    // If authoritative server manifest already matches this client's buildHash & version,
-    // ignore stale buildHash values coming from an older device's Firestore pulse write.
+    // If authoritative server manifest already matches this client's buildHash & version AND we already checked
+    // this exact pulse signature, ignore stale buildHash values coming from an older device's Firestore pulse write.
+    const pulseSignature = `${serverVer}:${pulseHash}`;
     const serverVersionKnown = serverManifest.version;
     const serverHashKnown = serverManifest.buildHash;
     if (
+      lastCheckedPulseRef.current === pulseSignature &&
       serverHashKnown &&
       serverHashKnown === APP_BUILD_HASH &&
       (!serverVer || !isNewerAppVersion(serverVer, APP_VERSION))
@@ -363,6 +366,7 @@ export function useAppUpdater(
     // If pulse announces a different version/hash, check authoritative server manifest right away,
     // and fall back cleanly to the newer Firestore pulse release if the HTTP manifest is unreachable or stale-cached.
     let cancelled = false;
+    lastCheckedPulseRef.current = pulseSignature;
     void fetchServerVersionManifest().then((manifest) => {
       if (cancelled || hasTriggeredRef.current) return;
       const authVer = manifest ? (manifest.payload.version || '').trim() : '';
@@ -553,28 +557,39 @@ export function useAppUpdater(
       if (!cancelled) setSwInfo(nextSw);
     };
 
-    // Defer real-time SSE listener slightly so initial UI hydration & database sync take priority
+    // Defer real-time SSE listener slightly so initial UI hydration & database sync take priority,
+    // and support clean reconnects if the browser suspends/closes the EventSource.
     let es: EventSource | null = null;
     let sseStartTimerId: number | null = null;
+    const connectSse = () => {
+      if (cancelled || typeof window === 'undefined' || !('EventSource' in window)) return;
+      if (es && es.readyState !== 2) return;
+      try {
+        if (es) {
+          es.close();
+          es = null;
+        }
+        const nextEs = new EventSource('/api/version-stream');
+        const handleSsePayload = (ev: MessageEvent) => {
+          if (cancelled) return;
+          try {
+            const parsed = JSON.parse(String(ev.data || '{}')) as VersionPayload;
+            evaluateServerPayload(parsed, 'sse');
+          } catch {
+            // Ignore malformed keepalive/event payloads
+          }
+        };
+        nextEs.addEventListener('version', handleSsePayload as EventListener);
+        nextEs.onmessage = handleSsePayload;
+        es = nextEs;
+      } catch {
+        // Fallback polling continues seamlessly if EventSource fails
+      }
+    };
+
     if (typeof window !== 'undefined' && 'EventSource' in window) {
       sseStartTimerId = window.setTimeout(() => {
-        if (cancelled) return;
-        try {
-          es = new EventSource('/api/version-stream');
-          const handleSsePayload = (ev: MessageEvent) => {
-            if (cancelled) return;
-            try {
-              const parsed = JSON.parse(String(ev.data || '{}')) as VersionPayload;
-              evaluateServerPayload(parsed, 'sse');
-            } catch {
-              // Ignore malformed keepalive/event payloads
-            }
-          };
-          es.addEventListener('version', handleSsePayload as EventListener);
-          es.onmessage = handleSsePayload;
-        } catch {
-          // Fallback polling continues seamlessly if EventSource fails
-        }
+        connectSse();
       }, 250);
     }
 
@@ -651,7 +666,7 @@ export function useAppUpdater(
       triggerSwReloadGuarded();
     };
     const onSwMessage = (ev: MessageEvent) => {
-      if (ev.data?.type === 'SW_ACTIVATED') {
+      if (ev.data?.type === 'SW_ACTIVATED' || ev.data?.type === 'FORCE_CLIENT_RELOAD') {
         const swVer = typeof ev.data?.version === 'string' ? ev.data.version : undefined;
         const swHash = typeof ev.data?.buildHash === 'string' ? ev.data.buildHash : undefined;
         triggerSwReloadGuarded(swVer, swHash);
@@ -706,6 +721,7 @@ export function useAppUpdater(
       void checkServerVersion();
     }, 10_000);
     const onFocusOrOnline = () => {
+      connectSse();
       void checkServerVersion();
       if ('serviceWorker' in navigator && import.meta.env.PROD) {
         navigator.serviceWorker

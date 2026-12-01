@@ -363,3 +363,31 @@ test('fetchAiJsonWithRetry does not mask later network failure with earlier 404 
     }
   }
 });
+
+test('extractQuestionsWithGemini respects retryOn504: false so adaptive chunk splitting triggers without redundant 504 retries', async () => {
+  let calls = 0;
+  const result = await extractQuestionsWithGemini(
+    {
+      content: '<p>1. Soal panjang...</p>',
+      mataPelajaran: 'Bahasa Indonesia',
+    },
+    {
+      maxRetries: 2,
+      baseDelayMs: 5,
+      retryOn504: false,
+      fetchImpl: (async () => {
+        calls += 1;
+        return new Response(
+          JSON.stringify({ code: 'TIMEOUT', error: 'Proses AI melebihi batas waktu.' }),
+          { status: 504, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch,
+    }
+  );
+
+  assert.equal(calls, 1);
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 504);
+  assert.equal(result.wasTimeoutOrNetwork, true);
+});
+

@@ -674,6 +674,7 @@ export interface RetryAiFetchOptions {
   timeoutMs?: number;
   maxRetries?: number;
   baseDelayMs?: number;
+  retryOn504?: boolean;
   fetchImpl?: typeof fetch;
   extraOrigins?: string[];
   onRetry?: (attempt: number, reason: string) => void;
@@ -705,6 +706,7 @@ export async function fetchAiJsonWithRetry<T>(
     timeoutMs = 36_000,
     maxRetries = 2,
     baseDelayMs = 650,
+    retryOn504 = true,
     fetchImpl = fetch,
     extraOrigins = [],
     onRetry,
@@ -833,7 +835,7 @@ export async function fetchAiJsonWithRetry<T>(
         res.status === 500 ||
         res.status === 502 ||
         res.status === 503 ||
-        res.status === 504;
+        (retryOn504 && res.status === 504);
 
       if (retryableStatus && sameHostRetry < maxRetries) {
         sameHostRetry += 1;
@@ -991,7 +993,10 @@ export interface GeminiExtractResponse {
  */
 export function extractQuestionsWithGemini(
   params: GeminiExtractParams,
-  options?: Pick<RetryAiFetchOptions, 'timeoutMs' | 'maxRetries' | 'baseDelayMs' | 'fetchImpl' | 'onRetry'>
+  options?: Pick<
+    RetryAiFetchOptions,
+    'timeoutMs' | 'maxRetries' | 'baseDelayMs' | 'retryOn504' | 'fetchImpl' | 'onRetry'
+  >
 ): Promise<RetryAiFetchResult<GeminiExtractResponse>> {
   const detected = detectQuestionSourceFormat({
     fileName: params.fileName,
@@ -1013,9 +1018,10 @@ export function extractQuestionsWithGemini(
         sourceFormat: detected.format,
       }),
     },
-    timeoutMs: options?.timeoutMs ?? 38_000,
+    timeoutMs: options?.timeoutMs ?? 65_000,
     maxRetries: options?.maxRetries ?? 2,
     baseDelayMs: options?.baseDelayMs ?? 650,
+    retryOn504: options?.retryOn504,
     fetchImpl: options?.fetchImpl,
     onRetry: options?.onRetry,
   });
@@ -1046,7 +1052,7 @@ export function generateQuestionsWithGemini(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     },
-    timeoutMs: options?.timeoutMs ?? 38_000,
+    timeoutMs: options?.timeoutMs ?? 65_000,
     maxRetries: options?.maxRetries ?? 2,
     baseDelayMs: options?.baseDelayMs ?? 700,
     fetchImpl: options?.fetchImpl,
@@ -1074,7 +1080,7 @@ export function enhanceQuestionsWithGemini(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     },
-    timeoutMs: options?.timeoutMs ?? 36_000,
+    timeoutMs: options?.timeoutMs ?? 65_000,
     maxRetries: options?.maxRetries ?? 2,
     baseDelayMs: options?.baseDelayMs ?? 700,
     fetchImpl: options?.fetchImpl,
@@ -1101,7 +1107,7 @@ export function analyzeQuestionsWithGemini<TReview>(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     },
-    timeoutMs: options?.timeoutMs ?? 36_000,
+    timeoutMs: options?.timeoutMs ?? 65_000,
     maxRetries: options?.maxRetries ?? 2,
     baseDelayMs: options?.baseDelayMs ?? 700,
     fetchImpl: options?.fetchImpl,

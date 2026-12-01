@@ -538,3 +538,79 @@ export function diagnoseVersionSync(params: {
     pulseBuildHash: pulseHash,
   };
 }
+
+/**
+ * Determines whether the running client should advance Firestore `settings/cbt_sync_pulse`
+ * so all other devices receive the newest release or verified same-version buildHash.
+ * Never allows stale older clients to overwrite newer versions or unverified hashes.
+ */
+export function shouldAdvanceCloudSyncPulse(params: {
+  clientVersion: string;
+  clientBuildHash: string;
+  remoteVersion?: string | null;
+  remoteBuildHash?: string | null;
+  authoritativeServerVersion?: string | null;
+  authoritativeServerBuildHash?: string | null;
+}): boolean {
+  const clientVer = (params.clientVersion || '').trim();
+  const clientHash = (params.clientBuildHash || '').trim();
+  const remoteVer = (params.remoteVersion || '').trim();
+  const remoteHash = (params.remoteBuildHash || '').trim();
+  const authVer = (params.authoritativeServerVersion || '').trim();
+  const authHash = (params.authoritativeServerBuildHash || '').trim();
+
+  if (!clientVer || !clientHash) return false;
+  if (!remoteVer) return true;
+  if (isNewerAppVersion(clientVer, remoteVer)) return true;
+  if (isNewerAppVersion(remoteVer, clientVer)) return false;
+
+  // Same version string: update if cloud pulse lacks a real buildHash
+  if (!remoteHash || (remoteHash === remoteVer && clientHash !== clientVer)) {
+    return true;
+  }
+
+  // Same version string with a different buildHash: advance ONLY when authoritative server
+  // manifest confirms this client holds the latest live buildHash.
+  if (remoteHash !== clientHash && authHash && authHash === clientHash) {
+    if (!authVer || authVer === clientVer) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Builds an ordered, deduplicated list of manifest endpoints combining `/api/version`
+ * candidates (same-origin + public origins) and same-origin `/version.json`.
+ */
+export function resolveServerManifestCandidates(
+  apiVersionUrls: string[],
+  sameOrigin?: string | null
+): Array<{ url: string; source: '/api/version' | '/version.json' }> {
+  const seen = new Set<string>();
+  const out: Array<{ url: string; source: '/api/version' | '/version.json' }> = [];
+
+  const push = (url: string, source: '/api/version' | '/version.json') => {
+    const clean = (url || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push({ url: clean, source });
+  };
+
+  if (apiVersionUrls.length > 0) {
+    push(apiVersionUrls[0], '/api/version');
+  } else {
+    push('/api/version', '/api/version');
+  }
+
+  const normalizedOrigin = (sameOrigin || '').trim().replace(/\/+$/, '');
+  push(normalizedOrigin ? `${normalizedOrigin}/version.json` : '/version.json', '/version.json');
+
+  for (let i = 1; i < apiVersionUrls.length; i++) {
+    push(apiVersionUrls[i], '/api/version');
+  }
+
+  return out;
+}
+

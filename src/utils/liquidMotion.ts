@@ -239,10 +239,10 @@ export function resolveMotionProfileForTier(
       fluidResolutionScale: 0.28,
       fluidTargetFps: 30,
       rippleLimit: 1,
-      morphDurationMs: 260,
-      sharedMorphDurationMs: 250,
+      morphDurationMs: 300,
+      sharedMorphDurationMs: 290,
       pillTransition:
-        'transform 260ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms cubic-bezier(0.22, 1, 0.36, 1)',
+        'transform 300ms cubic-bezier(0.22, 1.18, 0.36, 1), opacity 180ms cubic-bezier(0.22, 1, 0.36, 1)',
     };
   }
   if (tier === 'balanced') {
@@ -259,17 +259,17 @@ export function resolveMotionProfileForTier(
       fluidResolutionScale: 0.45,
       fluidTargetFps: 40,
       rippleLimit: 2,
-      morphDurationMs: 330,
-      sharedMorphDurationMs: 310,
+      morphDurationMs: 380,
+      sharedMorphDurationMs: 360,
       pillTransition:
-        'transform 330ms cubic-bezier(0.22, 1, 0.36, 1), width 300ms cubic-bezier(0.16, 1, 0.3, 1), height 300ms cubic-bezier(0.16, 1, 0.3, 1), opacity 180ms ease',
+        'transform 380ms cubic-bezier(0.22, 1.22, 0.36, 1), width 320ms cubic-bezier(0.16, 1, 0.3, 1), height 320ms cubic-bezier(0.16, 1, 0.3, 1), opacity 200ms ease',
     };
   }
   return {
     enableSpotlightMove: true,
     enableMagneticPull: true,
-    enableLiquidRipple: true,
     enableAuroraParallax: true,
+    enableLiquidRipple: true,
     enableMorphStretch: true,
     enable3DTilt: false,
     enableSharedMorph: true,
@@ -278,10 +278,10 @@ export function resolveMotionProfileForTier(
     fluidResolutionScale: 1.0,
     fluidTargetFps: 60,
     rippleLimit: 2,
-    morphDurationMs: 420,
-    sharedMorphDurationMs: 380,
+    morphDurationMs: 460,
+    sharedMorphDurationMs: 430,
     pillTransition:
-      'transform 420ms cubic-bezier(0.22, 1, 0.36, 1), width 380ms cubic-bezier(0.16, 1, 0.3, 1), height 380ms cubic-bezier(0.16, 1, 0.3, 1), opacity 200ms ease',
+      'transform 460ms cubic-bezier(0.22, 1.24, 0.36, 1), width 380ms cubic-bezier(0.16, 1, 0.3, 1), height 380ms cubic-bezier(0.16, 1, 0.3, 1), opacity 220ms ease',
   };
 }
 

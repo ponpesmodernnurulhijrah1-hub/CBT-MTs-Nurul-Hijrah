@@ -9,6 +9,8 @@ import {
   migrateLegacyStorageSchema,
   resolveMonotonicPulseVersion,
   resolveRemotePulseUpdateTarget,
+  resolveServerManifestCandidates,
+  shouldAdvanceCloudSyncPulse,
   shouldPurgeCacheName,
   shouldReloadForServiceWorkerUpdate,
   shouldSoftReloadFromSwHeartbeat,
@@ -334,3 +336,72 @@ test('resolveRemotePulseUpdateTarget triggers installed PWA update even when HTT
   assert.equal(noDowngradeRes.shouldUpdate, false);
   assert.equal(noDowngradeRes.effectiveVersion, '2026.11.30-v19');
 });
+
+test('shouldAdvanceCloudSyncPulse advances newer releases and server-confirmed hotfix hashes without downgrading', () => {
+  assert.equal(isNewerAppVersion('2026.12.01-v22', '2026.11.30-v21'), true);
+  assert.equal(isNewerAppVersion('2026.11.30-v21', '2026.12.01-v22'), false);
+
+  // Newer client advances pulse immediately
+  assert.equal(
+    shouldAdvanceCloudSyncPulse({
+      clientVersion: '2026.12.01-v22',
+      clientBuildHash: 'hash_v22_aaa',
+      remoteVersion: '2026.11.30-v21',
+      remoteBuildHash: 'hash_v21_old',
+    }),
+    true
+  );
+
+  // Older client never downgrades pulse
+  assert.equal(
+    shouldAdvanceCloudSyncPulse({
+      clientVersion: '2026.11.30-v21',
+      clientBuildHash: 'hash_v21_old',
+      remoteVersion: '2026.12.01-v22',
+      remoteBuildHash: 'hash_v22_aaa',
+    }),
+    false
+  );
+
+  // Same version with different buildHash requires authoritative server confirmation
+  assert.equal(
+    shouldAdvanceCloudSyncPulse({
+      clientVersion: '2026.12.01-v22',
+      clientBuildHash: 'hash_v22_new',
+      remoteVersion: '2026.12.01-v22',
+      remoteBuildHash: 'hash_v22_old',
+      authoritativeServerVersion: '2026.12.01-v22',
+      authoritativeServerBuildHash: 'hash_v22_old',
+    }),
+    false
+  );
+
+  assert.equal(
+    shouldAdvanceCloudSyncPulse({
+      clientVersion: '2026.12.01-v22',
+      clientBuildHash: 'hash_v22_new',
+      remoteVersion: '2026.12.01-v22',
+      remoteBuildHash: 'hash_v22_old',
+      authoritativeServerVersion: '2026.12.01-v22',
+      authoritativeServerBuildHash: 'hash_v22_new',
+    }),
+    true
+  );
+});
+
+test('resolveServerManifestCandidates prioritizes same-origin /api/version, /version.json, then public fallback origins', () => {
+  const candidates = resolveServerManifestCandidates(
+    [
+      'https://app.example.com/api/version',
+      'https://shared.example.com/api/version',
+      'https://app.example.com/api/version',
+    ],
+    'https://app.example.com'
+  );
+  assert.deepEqual(candidates, [
+    { url: 'https://app.example.com/api/version', source: '/api/version' },
+    { url: 'https://app.example.com/version.json', source: '/version.json' },
+    { url: 'https://shared.example.com/api/version', source: '/api/version' },
+  ]);
+});
+

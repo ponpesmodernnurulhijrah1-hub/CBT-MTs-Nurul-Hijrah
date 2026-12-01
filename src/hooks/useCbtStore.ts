@@ -65,6 +65,7 @@ import {
 import {
   isNewerAppVersion,
   resolveMonotonicPulseVersion,
+  shouldAdvanceCloudSyncPulse,
 } from '../utils/updaterLogic';
 import { pruneExpiredMapEntries } from '../utils/concurrencyUtils';
 
@@ -1700,31 +1701,80 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
             remotePulseHashRef.current = remoteHash;
             setPulseBuildHash(remoteHash);
           }
-          // If this device runs a newer release (or matching release missing buildHash) than Firestore's recorded pulse,
-          // bump cloud pulse forward so every other installed PWA immediately receives the new version & build hash!
+          // If this device runs a newer release (or a verified newer buildHash of the same release),
+          // bump cloud pulse forward so every other installed PWA/browser immediately receives the update!
           if (
             !pulseBootSyncedRef.current &&
-            (!remoteVer ||
-              isNewerAppVersion(APP_VERSION, remoteVer) ||
-              (remoteVer === APP_VERSION &&
-                (!remoteHash || (remoteHash === remoteVer && APP_BUILD_HASH !== APP_VERSION)))) &&
             (typeof navigator === 'undefined' || navigator.onLine)
           ) {
-            pulseBootSyncedRef.current = true;
-            const nowIso = new Date().toISOString();
-            void setDoc(
-              doc(db, 'settings', 'cbt_sync_pulse'),
-              {
-                rev: Date.now(),
-                updatedAt: nowIso,
-                summary: `Rilis versi aplikasi ${APP_VERSION}`,
-                deviceId: deviceIdRef.current,
-                appVersion: APP_VERSION,
-                buildHash: APP_BUILD_HASH,
-                schemaVersion: APP_SCHEMA_VERSION,
-              },
-              { merge: true }
-            ).catch(() => {});
+            const canAdvanceImmediately = shouldAdvanceCloudSyncPulse({
+              clientVersion: APP_VERSION,
+              clientBuildHash: APP_BUILD_HASH,
+              remoteVersion: remoteVer,
+              remoteBuildHash: remoteHash,
+            });
+            if (canAdvanceImmediately) {
+              pulseBootSyncedRef.current = true;
+              const nowIso = new Date().toISOString();
+              void setDoc(
+                doc(db, 'settings', 'cbt_sync_pulse'),
+                {
+                  rev: Date.now(),
+                  updatedAt: nowIso,
+                  summary: `Rilis versi aplikasi ${APP_VERSION}`,
+                  deviceId: deviceIdRef.current,
+                  appVersion: APP_VERSION,
+                  buildHash: APP_BUILD_HASH,
+                  schemaVersion: APP_SCHEMA_VERSION,
+                },
+                { merge: true }
+              ).catch(() => {});
+            } else if (
+              remoteVer === APP_VERSION &&
+              remoteHash &&
+              remoteHash !== APP_BUILD_HASH
+            ) {
+              pulseBootSyncedRef.current = true;
+              void fetchWithTimeout(
+                `/api/version?_cb=${Date.now()}`,
+                { cache: 'no-store' },
+                4500
+              )
+                .then((res) => (res.ok ? res.json() : null))
+                .then(
+                  (manifest: { version?: string; buildHash?: string; buildId?: string } | null) => {
+                    if (!active || !manifest) return;
+                    const authVer = String(manifest.version || '').trim();
+                    const authHash = String(manifest.buildHash || manifest.buildId || '').trim();
+                    if (
+                      shouldAdvanceCloudSyncPulse({
+                        clientVersion: APP_VERSION,
+                        clientBuildHash: APP_BUILD_HASH,
+                        remoteVersion: remoteVer,
+                        remoteBuildHash: remoteHash,
+                        authoritativeServerVersion: authVer,
+                        authoritativeServerBuildHash: authHash,
+                      })
+                    ) {
+                      const nowIso = new Date().toISOString();
+                      void setDoc(
+                        doc(db, 'settings', 'cbt_sync_pulse'),
+                        {
+                          rev: Date.now(),
+                          updatedAt: nowIso,
+                          summary: `Sinkronisasi build ${APP_VERSION}`,
+                          deviceId: deviceIdRef.current,
+                          appVersion: APP_VERSION,
+                          buildHash: APP_BUILD_HASH,
+                          schemaVersion: APP_SCHEMA_VERSION,
+                        },
+                        { merge: true }
+                      ).catch(() => {});
+                    }
+                  }
+                )
+                .catch(() => {});
+            }
           }
           if (data.updatedAt) {
             setLastSyncedAt(String(data.updatedAt));

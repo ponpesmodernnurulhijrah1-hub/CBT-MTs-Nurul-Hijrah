@@ -7,8 +7,8 @@
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
     --ease-ios: cubic-bezier(0.22, 1, 0.36, 1);
     --ease-ios-fluid: cubic-bezier(0.16, 1, 0.3, 1);
-    --ease-ios-spring: cubic-bezier(0.28, 1.32, 0.42, 1);
-    --ease-ios-elastic: cubic-bezier(0.34, 1.56, 0.64, 1);
+    --ease-ios-spring: cubic-bezier(0.26, 1.38, 0.44, 1);
+    --ease-ios-elastic: cubic-bezier(0.22, 1.24, 0.36, 1);
     --aurora-dx: 0px;
     --aurora-dy: 0px;
     --glass-blur-radius: 24px;
@@ -332,10 +332,10 @@
       inset 1px 1px 0 rgba(255, 255, 255, 0.94),
       inset -1px -1px 4px rgba(30, 58, 138, 0.05);
     transition:
-      transform 260ms var(--ease-ios-fluid),
-      opacity 200ms ease,
-      border-color 200ms ease,
-      box-shadow 260ms var(--ease-ios-fluid);
+      transform 360ms var(--ease-ios-elastic),
+      opacity 220ms ease,
+      border-color 220ms ease,
+      box-shadow 320ms var(--ease-ios-fluid);
   }
 
   .surface-card-interactive::after {
@@ -346,22 +346,23 @@
     pointer-events: none;
     opacity: 0;
     background: radial-gradient(
-      200px circle at var(--lx, 50%) var(--ly, 50%),
-      rgba(255, 255, 255, 0.46) 0%,
-      rgba(224, 242, 254, 0.16) 44%,
-      transparent 74%
+      245px circle at var(--lx, 50%) var(--ly, 50%),
+      rgba(255, 255, 255, 0.58) 0%,
+      rgba(165, 243, 252, 0.24) 42%,
+      rgba(192, 132, 252, 0.1) 66%,
+      transparent 78%
     );
-    transition: opacity 220ms var(--ease-ios-fluid);
+    transition: opacity 240ms var(--ease-ios-fluid);
   }
 
   .surface-card-interactive:hover {
-    transform: translate3d(0, -1.5px, 0);
-    border-color: rgba(255, 255, 255, 0.92);
+    transform: translate3d(0, -3px, 0) scale3d(1.006, 1.006, 1);
+    border-color: rgba(255, 255, 255, 0.96);
     box-shadow:
-      0 20px 38px -18px rgba(15, 23, 42, 0.18),
-      0 6px 14px -4px rgba(15, 23, 42, 0.07),
-      inset 1px 1px 0 rgba(255, 255, 255, 0.96),
-      inset -1px -1px 4px rgba(30, 58, 138, 0.06);
+      0 24px 44px -18px rgba(15, 23, 42, 0.2),
+      0 8px 18px -4px rgba(37, 99, 235, 0.1),
+      inset 1px 1px 0 rgba(255, 255, 255, 0.98),
+      inset -1px -1px 4px rgba(30, 58, 138, 0.07);
   }
 
   .surface-card-interactive:hover::after,
@@ -376,8 +377,8 @@
   }
 
   button.surface-card-interactive:active:not(:disabled) {
-    transform: translate3d(0, 1px, 0) scale3d(0.98, 0.98, 1);
-    transition-duration: 105ms;
+    transform: translate3d(0, 1.5px, 0) scale3d(0.968, 0.968, 1);
+    transition-duration: 95ms;
     transition-timing-function: var(--ease-ios-fluid);
   }
 
@@ -444,10 +445,10 @@
       inset 1px 1px 1.5px rgba(255, 255, 255, 0.92),
       inset -1.5px -1.5px 6px rgba(30, 58, 138, 0.08);
     transition:
-      transform 280ms var(--ease-ios-fluid),
-      border-color 200ms ease,
-      background-color 200ms ease,
-      box-shadow 240ms var(--ease-ios-fluid);
+      transform 360ms var(--ease-ios-elastic),
+      border-color 220ms ease,
+      background-color 220ms ease,
+      box-shadow 280ms var(--ease-ios-fluid);
   }
 
   .liquid-option-card::after {
@@ -458,11 +459,11 @@
     pointer-events: none;
     opacity: 0;
     background: radial-gradient(
-      210px circle at var(--lx, 50%) var(--ly, 50%),
-      rgba(255, 255, 255, 0.64) 0%,
-      rgba(34, 211, 238, 0.22) 40%,
-      rgba(232, 121, 249, 0.12) 60%,
-      transparent 78%
+      250px circle at var(--lx, 50%) var(--ly, 50%),
+      rgba(255, 255, 255, 0.72) 0%,
+      rgba(34, 211, 238, 0.28) 40%,
+      rgba(192, 132, 252, 0.15) 64%,
+      transparent 80%
     );
     transition: opacity 250ms var(--ease-ios-fluid);
   }
@@ -479,8 +480,8 @@
   }
 
   .liquid-option-card:active {
-    transform: scale3d(0.968, 0.968, 1);
-    transition-duration: 110ms;
+    transform: scale3d(0.96, 0.96, 1);
+    transition-duration: 100ms;
     transition-timing-function: var(--ease-ios-fluid);
   }
 
@@ -542,8 +543,28 @@
       0 8px 20px -6px rgba(15, 23, 42, 0.1),
       inset 1px 1px 0 rgba(255, 255, 255, 0.96),
       inset -1px -1px 4px rgba(30, 58, 138, 0.06);
-    transition: transform 280ms var(--ease-ios-fluid), box-shadow 260ms ease;
-    animation: modalSpringIn 300ms var(--ease-ios);
+    transition: transform 360ms var(--ease-ios-elastic), box-shadow 280ms ease;
+    animation: modalSpringIn 430ms var(--ease-ios-elastic);
+  }
+
+  .glass-modal::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    clip-path: inset(0 round 26px);
+    pointer-events: none;
+    z-index: 2;
+    background: linear-gradient(
+      115deg,
+      transparent 18%,
+      rgba(255, 255, 255, 0.56) 44%,
+      rgba(165, 243, 252, 0.34) 52%,
+      transparent 76%
+    );
+    transform: translate3d(-120%, 0, 0);
+    opacity: 0;
+    animation: liquidGlassSheenSweep 680ms var(--ease-ios-fluid) 40ms 1;
   }
 
   /* Tactile iOS Glass Input (avoids nested backdrop-blur overhead inside blurred cards) */
@@ -579,11 +600,11 @@
       0 3px 0 -1px rgba(15, 23, 42, 0.12),
       0 6px 14px -6px rgba(15, 23, 42, 0.16);
     transition:
-      transform 240ms var(--ease-ios-fluid),
+      transform 340ms var(--ease-ios-elastic),
       opacity 180ms ease,
       background-color 180ms ease,
       border-color 180ms ease,
-      box-shadow 200ms var(--ease-ios-fluid);
+      box-shadow 260ms var(--ease-ios-fluid);
   }
 
   .btn-press:hover:not(:disabled)::after,
@@ -596,20 +617,20 @@
     pointer-events: none;
     opacity: 1;
     background: radial-gradient(
-      135px circle at var(--lx, 50%) var(--ly, 50%),
-      rgba(255, 255, 255, 0.52) 0%,
-      rgba(224, 242, 254, 0.2) 45%,
+      165px circle at var(--lx, 50%) var(--ly, 50%),
+      rgba(255, 255, 255, 0.62) 0%,
+      rgba(165, 243, 252, 0.28) 45%,
       transparent 78%
     );
   }
 
   .btn-press:hover:not(:disabled) {
-    transform: translate3d(var(--mx, 0px), calc(var(--my, 0px) - 1.5px), 0);
+    transform: translate3d(var(--mx, 0px), calc(var(--my, 0px) - 2px), 0) scale3d(1.012, 1.012, 1);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.84),
+      inset 0 1px 0 rgba(255, 255, 255, 0.88),
       inset 0 -1.5px 0 rgba(15, 23, 42, 0.14),
       0 4px 0 -1px rgba(15, 23, 42, 0.14),
-      0 10px 20px -8px rgba(15, 23, 42, 0.22);
+      0 12px 24px -8px rgba(37, 99, 235, 0.24);
   }
 
   .btn-press:active:not(:disabled),
@@ -618,12 +639,12 @@
   }
 
   .btn-press:active:not(:disabled) {
-    transform: translate3d(0, 1.5px, 0) scale3d(0.975, 0.975, 1);
+    transform: translate3d(0, 1.5px, 0) scale3d(0.962, 0.962, 1);
     box-shadow:
       inset 0 2px 4px rgba(15, 23, 42, 0.16),
       inset 0 1px 0 rgba(255, 255, 255, 0.36),
       0 1px 0 0 rgba(15, 23, 42, 0.08);
-    transition-duration: 95ms;
+    transition-duration: 90ms;
     transition-timing-function: var(--ease-ios-fluid);
   }
 
@@ -652,12 +673,13 @@
     will-change: transform, opacity;
     background: radial-gradient(
       circle at center,
-      rgba(255, 255, 255, 0) 24%,
-      rgba(103, 232, 249, 0.34) 56%,
-      rgba(255, 255, 255, 0.62) 78%,
+      rgba(255, 255, 255, 0) 20%,
+      rgba(56, 189, 248, 0.44) 48%,
+      rgba(165, 243, 252, 0.56) 66%,
+      rgba(255, 255, 255, 0.84) 80%,
       rgba(255, 255, 255, 0) 100%
     );
-    animation: liquidWaterRipple 540ms var(--ease-ios-fluid) forwards;
+    animation: liquidWaterRipple 620ms var(--ease-ios-fluid) forwards;
   }
 
   /* Translucent Liquid Glass Header & Footer (compositor-friendly sticky layer) */
@@ -783,21 +805,21 @@
 
   /* Organic mercury droplet swell/stretch & satellite pull while sliding between tabs */
   [data-morphing="true"][data-morph-axis="horizontal"]::before {
-    transform: scale3d(1.08, 0.92, 1);
+    transform: scale3d(1.13, 0.87, 1);
   }
 
   [data-morphing="true"][data-morph-axis="horizontal"]::after {
-    opacity: 0.88;
-    transform: translate3d(-16%, 0, 0) scale3d(0.76, 0.68, 1);
+    opacity: 0.96;
+    transform: translate3d(-22%, 0, 0) scale3d(0.84, 0.72, 1);
   }
 
   [data-morphing="true"][data-morph-axis="vertical"]::before {
-    transform: scale3d(0.94, 1.08, 1);
+    transform: scale3d(0.89, 1.13, 1);
   }
 
   [data-morphing="true"][data-morph-axis="vertical"]::after {
-    opacity: 0.88;
-    transform: translate3d(0, -14%, 0) scale3d(0.68, 0.76, 1);
+    opacity: 0.96;
+    transform: translate3d(0, -18%, 0) scale3d(0.72, 0.84, 1);
   }
 }
 
@@ -961,34 +983,34 @@ html[data-particles='off'] .liquid-ripple-wave {
 }
 
 html[data-perf-tier='lite'] .panel-enter {
-  animation: panelFadeIn 250ms var(--ease-ios-fluid) backwards;
+  animation: panelFadeIn 290ms var(--ease-ios-elastic) backwards;
 }
 
 html[data-perf-tier='lite'] .portal-transition-enter {
-  animation: portalSlideFadeIn 270ms var(--ease-ios-fluid) backwards;
+  animation: portalSlideFadeIn 320ms var(--ease-ios-elastic) backwards;
 }
 
 html[data-perf-tier='lite'] .tab-slide-forward,
 html[data-perf-tier='lite'] .question-slide-next {
-  animation: tabSlideForward 260ms var(--ease-ios-fluid) backwards;
+  animation: tabSlideForward 290ms var(--ease-ios-elastic) backwards;
 }
 
 html[data-perf-tier='lite'] .tab-slide-backward,
 html[data-perf-tier='lite'] .question-slide-prev {
-  animation: tabSlideBackward 260ms var(--ease-ios-fluid) backwards;
+  animation: tabSlideBackward 290ms var(--ease-ios-elastic) backwards;
 }
 
 html[data-perf-tier='lite'] .liquid-option-stagger {
-  animation: optionStaggerFlow 230ms var(--ease-ios-fluid) backwards;
-  animation-delay: calc(min(var(--option-index, 0), 5) * 22ms);
+  animation: optionStaggerFlow 270ms var(--ease-ios-elastic) backwards;
+  animation-delay: calc(min(var(--option-index, 0), 5) * 24ms);
 }
 
 html[data-perf-tier='lite'] .tab-slide-up {
-  animation: panelFadeIn 240ms var(--ease-ios-fluid) backwards;
+  animation: panelFadeIn 280ms var(--ease-ios-elastic) backwards;
 }
 
 html[data-perf-tier='lite'] .glass-modal {
-  animation: modalSpringIn 250ms var(--ease-ios-fluid);
+  animation: modalSpringIn 300ms var(--ease-ios-elastic);
 }
 
 .surface-card-interactive:focus-visible,
@@ -1019,68 +1041,102 @@ html[data-perf-tier='lite'] .glass-modal {
    ============================================================================ */
 @keyframes liquidWaterRipple {
   0% {
-    opacity: 0.72;
-    transform: scale3d(0.08, 0.08, 1);
+    opacity: 0.86;
+    transform: scale3d(0.06, 0.06, 1);
   }
-  55% {
-    opacity: 0.4;
+  52% {
+    opacity: 0.48;
   }
   100% {
     opacity: 0;
-    transform: scale3d(1, 1, 1);
+    transform: scale3d(1.04, 1.04, 1);
+  }
+}
+
+@keyframes liquidGlassSheenSweep {
+  0% {
+    opacity: 0;
+    transform: translate3d(-115%, 0, 0);
+  }
+  20% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(120%, 0, 0);
   }
 }
 
 @keyframes panelFadeIn {
-  from {
+  0% {
     opacity: 0;
-    transform: translate3d(0, 12px, 0) scale3d(0.986, 0.986, 1);
+    transform: translate3d(0, 22px, 0) scale3d(0.962, 0.962, 1);
   }
-  to {
+  65% {
+    opacity: 1;
+    transform: translate3d(0, -2px, 0) scale3d(1.006, 1.006, 1);
+  }
+  100% {
     opacity: 1;
     transform: none;
   }
 }
 
 @keyframes modalSpringIn {
-  from {
+  0% {
     opacity: 0;
-    transform: translate3d(0, 14px, 0) scale3d(0.96, 0.96, 1);
+    transform: translate3d(0, 26px, 0) scale3d(0.915, 0.915, 1);
   }
-  to {
+  68% {
+    opacity: 1;
+    transform: translate3d(0, -2px, 0) scale3d(1.015, 1.015, 1);
+  }
+  100% {
     opacity: 1;
     transform: none;
   }
 }
 
 @keyframes portalSlideFadeIn {
-  from {
+  0% {
     opacity: 0;
-    transform: translate3d(0, 12px, 0) scale3d(0.985, 0.985, 1);
+    transform: translate3d(0, 28px, 0) scale3d(0.95, 0.95, 1);
   }
-  to {
+  66% {
+    opacity: 1;
+    transform: translate3d(0, -2px, 0) scale3d(1.006, 1.006, 1);
+  }
+  100% {
     opacity: 1;
     transform: none;
   }
 }
 
 @keyframes tabSlideForward {
-  from {
+  0% {
     opacity: 0;
-    transform: translate3d(16px, 0, 0) scale3d(0.988, 0.988, 1);
+    transform: translate3d(32px, 4px, 0) scale3d(0.97, 0.985, 1);
   }
-  to {
+  68% {
+    opacity: 1;
+    transform: translate3d(-3px, 0, 0) scale3d(1.004, 1, 1);
+  }
+  100% {
     opacity: 1;
     transform: none;
   }
 }
 
 @keyframes tabSlideBackward {
-  from {
+  0% {
     opacity: 0;
-    transform: translate3d(-16px, 0, 0) scale3d(0.988, 0.988, 1);
+    transform: translate3d(-32px, 4px, 0) scale3d(0.97, 0.985, 1);
   }
-  to {
+  68% {
+    opacity: 1;
+    transform: translate3d(3px, 0, 0) scale3d(1.004, 1, 1);
+  }
+  100% {
     opacity: 1;
     transform: none;
   }
@@ -1132,11 +1188,15 @@ html[data-perf-tier='lite'] .glass-modal {
 }
 
 @keyframes optionStaggerFlow {
-  from {
+  0% {
     opacity: 0;
-    transform: translate3d(0, 11px, 0) scale3d(0.985, 0.985, 1);
+    transform: translate3d(0, 18px, 0) scale3d(0.96, 0.96, 1);
   }
-  to {
+  68% {
+    opacity: 1;
+    transform: translate3d(0, -2px, 0) scale3d(1.008, 1.008, 1);
+  }
+  100% {
     opacity: 1;
     transform: none;
   }
@@ -1155,42 +1215,42 @@ html[data-perf-tier='lite'] .glass-modal {
 
 .panel-enter {
   will-change: auto;
-  animation: panelFadeIn 340ms var(--ease-ios) backwards;
+  animation: panelFadeIn 440ms var(--ease-ios-elastic) backwards;
 }
 
 .portal-transition-enter {
   will-change: auto;
-  animation: portalSlideFadeIn 380ms var(--ease-ios) backwards;
+  animation: portalSlideFadeIn 480ms var(--ease-ios-elastic) backwards;
 }
 
 .tab-slide-forward {
   will-change: auto;
-  animation: tabSlideForward 340ms var(--ease-ios) backwards;
+  animation: tabSlideForward 420ms var(--ease-ios-elastic) backwards;
 }
 
 .tab-slide-backward {
   will-change: auto;
-  animation: tabSlideBackward 340ms var(--ease-ios) backwards;
+  animation: tabSlideBackward 420ms var(--ease-ios-elastic) backwards;
 }
 
 .tab-slide-up {
   will-change: auto;
-  animation: panelFadeIn 320ms var(--ease-ios) backwards;
+  animation: panelFadeIn 400ms var(--ease-ios-elastic) backwards;
 }
 
 .question-slide-next {
   will-change: auto;
-  animation: tabSlideForward 360ms var(--ease-ios-fluid) backwards;
+  animation: tabSlideForward 420ms var(--ease-ios-elastic) backwards;
 }
 
 .question-slide-prev {
   will-change: auto;
-  animation: tabSlideBackward 360ms var(--ease-ios-fluid) backwards;
+  animation: tabSlideBackward 420ms var(--ease-ios-elastic) backwards;
 }
 
 .liquid-option-stagger {
-  animation: optionStaggerFlow 320ms var(--ease-ios-fluid) backwards;
-  animation-delay: calc(min(var(--option-index, 0), 5) * 30ms);
+  animation: optionStaggerFlow 390ms var(--ease-ios-elastic) backwards;
+  animation-delay: calc(min(var(--option-index, 0), 5) * 34ms);
 }
 
 .liquid-question-btn:hover:not(:disabled) {
@@ -1425,6 +1485,7 @@ html[data-perf-tier='lite'] .glass-modal {
   .question-slide-prev,
   .liquid-option-stagger,
   .glass-modal,
+  .glass-modal::before,
   .pet-breathe,
   .pet-proud,
   .pet-bored,

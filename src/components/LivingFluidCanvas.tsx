@@ -276,7 +276,7 @@ export const LivingFluidCanvas: React.FC<LivingFluidCanvasProps> = ({ zenFocus =
       pointer.y += (pointer.targetY - pointer.y) * Math.min(1, dtSec * 8);
       pointer.vx = Math.max(-1.5, Math.min(1.5, (pointer.x - prevX) * 18));
       pointer.vy = Math.max(-1.5, Math.min(1.5, (pointer.y - prevY) * 18));
-      pointer.impulse *= Math.pow(0.18, dtSec);
+      pointer.impulse *= Math.pow(0.24, dtSec);
 
       if (gl && program) {
         gl.useProgram(program);
@@ -440,7 +440,7 @@ export const LivingFluidCanvas: React.FC<LivingFluidCanvasProps> = ({ zenFocus =
       const h = Math.max(1, window.innerHeight);
       pointer.targetX = Math.min(1, Math.max(0, e.clientX / w));
       pointer.targetY = Math.min(1, Math.max(0, e.clientY / h));
-      pointer.impulse = 1.0;
+      pointer.impulse = 1.25;
     };
 
     const onVisibilityChange = () => {
