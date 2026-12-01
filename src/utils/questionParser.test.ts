@@ -146,3 +146,136 @@ test('parseRichHtmlQuestions skips document title preamble and extracts explicit
   assert.ok(!parsed[0].pertanyaanHtml.includes('Bobot:'));
   assert.equal(parsed[0].pembahasan, 'Bilangan prima pada opsi adalah 2 dan 5.');
 });
+
+test('parseRichHtmlQuestions extracts English exams with shared passage, True/False options, Multiple Select, and Answer Key', () => {
+  const englishExam = `
+    <p><strong>Read the passage for questions 1 to 2:</strong></p>
+    <p>Photosynthesis converts sunlight into chemical energy inside plant chloroplasts.</p>
+
+    <p>Question 1. Where does photosynthesis take place according to the passage?</p>
+    <p>A. Mitochondria</p>
+    <p>B. Chloroplasts</p>
+    <p>C. Nucleus</p>
+    <p>D. Ribosome</p>
+    <p>Explanation: Chloroplasts contain chlorophyll for photosynthesis.</p>
+
+    <p>Question 2. Sunlight is required for photosynthesis.</p>
+    <p>A. True</p>
+    <p>B. False</p>
+
+    <p>Question 3. Which of the following are prime numbers? (Multiple Select)</p>
+    <p>A. 2</p>
+    <p>B. 4</p>
+    <p>C. 5</p>
+    <p>D. 9</p>
+    <p>Answer: A and C</p>
+
+    <p><strong>ANSWER KEY</strong></p>
+    <p>1. B</p>
+    <p>2. True</p>
+  `;
+
+  const parsed = parseRichHtmlQuestions(englishExam);
+  assert.equal(parsed.length, 3);
+
+  assert.equal(parsed[0].tipe, 'PG');
+  assert.ok(parsed[0].pertanyaanHtml.includes('Photosynthesis converts sunlight'));
+  assert.deepEqual(parsed[0].opsi, ['Mitochondria', 'Chloroplasts', 'Nucleus', 'Ribosome']);
+  assert.deepEqual(parsed[0].kunciJawaban, ['B']);
+  assert.equal(parsed[0].pembahasan, 'Chloroplasts contain chlorophyll for photosynthesis.');
+
+  assert.equal(parsed[1].tipe, 'BENAR_SALAH');
+  assert.deepEqual(parsed[1].opsi, ['Benar', 'Salah']);
+  assert.deepEqual(parsed[1].kunciJawaban, ['Benar']);
+
+  assert.equal(parsed[2].tipe, 'PG_KOMPLEKS');
+  assert.deepEqual(parsed[2].kunciJawaban, ['A', 'C']);
+});
+
+test('parseRichHtmlQuestions extracts Arabic RTL exams with harakat, Arabic-Indic numerals, Arabic options, inline options, and keys', () => {
+  const arabicExam = `
+    ١. مَا عَاصِمَةُ المَمْلَكَةِ العَرَبِيَّةِ السُّعُودِيَّةِ؟
+    أ. جَدَّةُ
+    ب. الرِّيَاضُ
+    ج. مَكَّةُ
+    د. الدَّمَّامُ
+    الإجابة الصحيحة: ب
+    الشرح: الرياض هي العاصمة الرسمية للمملكة العربية السعودية.
+
+    ٢. الشَّمْسُ تَشْرُقُ مِنَ المَشْرِقِ.
+    أ. صحيح
+    ب. خطأ
+    الإجابة: أ
+
+    ٣. اختر الأركان الصحيحة للإسلام:
+    أ. الشهادتان   ب. النوم   ج. الصلاة   د. الغيبة
+    النوع: متعدد الإجابات
+    الإجابة: أ و ج
+  `;
+
+  const parsed = parseRichHtmlQuestions(arabicExam);
+  assert.equal(parsed.length, 3);
+
+  assert.equal(parsed[0].tipe, 'PG');
+  assert.ok(parsed[0].pertanyaanHtml.includes('dir="rtl"'));
+  assert.ok(parsed[0].pertanyaanHtml.includes('مَا عَاصِمَةُ'));
+  assert.deepEqual(parsed[0].opsi, ['جَدَّةُ', 'الرِّيَاضُ', 'مَكَّةُ', 'الدَّمَّامُ']);
+  assert.deepEqual(parsed[0].kunciJawaban, ['B']);
+  assert.ok(parsed[0].pembahasan?.includes('الرياض'));
+
+  assert.equal(parsed[1].tipe, 'BENAR_SALAH');
+  assert.deepEqual(parsed[1].opsi, ['Benar', 'Salah']);
+  assert.deepEqual(parsed[1].kunciJawaban, ['Benar']);
+
+  assert.equal(parsed[2].tipe, 'PG_KOMPLEKS');
+  assert.deepEqual(parsed[2].opsi, ['الشهادتان', 'النوم', 'الصلاة', 'الغيبة']);
+  assert.deepEqual(parsed[2].kunciJawaban, ['A', 'C']);
+});
+
+test('parseRichHtmlQuestions handles European, Japanese/Mandarin CJK, and multilingual CSV tables', () => {
+  const mixedText = `
+    Pregunta 1. ¿Cuál es la capital de España?
+    A. Barcelona
+    B. Madrid
+    C. Sevilla
+    D. Valencia
+    Respuesta: B
+    Explicación: Madrid es la capital desde el siglo XVI.
+
+    第2题 日本の首都はどこですか？
+    Ａ．大阪
+    Ｂ．京都
+    Ｃ．東京
+    Ｄ．札幌
+    答案：C
+    解説：東京は日本の首都です。
+  `;
+
+  const parsedText = parseRichHtmlQuestions(mixedText);
+  assert.equal(parsedText.length, 2);
+  assert.equal(parsedText[0].tipe, 'PG');
+  assert.deepEqual(parsedText[0].opsi, ['Barcelona', 'Madrid', 'Sevilla', 'Valencia']);
+  assert.deepEqual(parsedText[0].kunciJawaban, ['B']);
+  assert.equal(parsedText[0].pembahasan, 'Madrid es la capital desde el siglo XVI.');
+
+  assert.equal(parsedText[1].tipe, 'PG');
+  assert.ok(parsedText[1].pertanyaanHtml.includes('日本の首都'));
+  assert.deepEqual(parsedText[1].opsi, ['大阪', '京都', '東京', '札幌']);
+  assert.deepEqual(parsedText[1].kunciJawaban, ['C']);
+  assert.equal(parsedText[1].pembahasan, '東京は日本の首都です。');
+
+  const arabicCsv = [
+    'الرقم,النوع,السؤال,الخيار أ,الخيار ب,الخيار ج,الخيار د,الإجابة الصحيحة,الدرجة,الشرح',
+    '١,اختيار من متعدد,كم عدد ركعات صلاة الفجر؟,ركعتان,ثلاث ركعات,أربع ركعات,خمس ركعات,أ,١٠,صلاة الفجر ركعتان.',
+    '٢,صواب وخطأ,القمر كوكب مضيء بذاته,,,,,خطأ,١٠,القمر يعكس ضوء الشمس.',
+  ].join('\n');
+
+  const parsedCsv = parseRichHtmlQuestions(arabicCsv);
+  assert.equal(parsedCsv.length, 2);
+  assert.equal(parsedCsv[0].tipe, 'PG');
+  assert.deepEqual(parsedCsv[0].kunciJawaban, ['A']);
+  assert.equal(parsedCsv[0].bobot, 10);
+  assert.equal(parsedCsv[1].tipe, 'BENAR_SALAH');
+  assert.deepEqual(parsedCsv[1].kunciJawaban, ['Salah']);
+});
+

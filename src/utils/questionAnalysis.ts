@@ -1,6 +1,10 @@
 import type { ExamResult, Question, QuestionType } from '../types/cbt';
 import { getOptionLetter } from './examLogic';
 import type { ParsedQuestionDraft } from './questionParser';
+import {
+  classifyMultilingualBoolean,
+  stripMultilingualOptionPrefix,
+} from './multilingualQuestionHelpers.ts';
 
 export type CognitiveLevel = 'LOTS (C1-C2)' | 'MOTS (C3)' | 'HOTS (C4-C6)';
 export type QualityVerdict = 'Baik' | 'Perlu Revisi' | 'Kritis';
@@ -76,10 +80,10 @@ export function stripHtmlToPlainText(html: string): string {
 }
 
 const HOTS_PATTERN =
-  /\b(mengapa|analisis(?:lah)?|analisislah|bandingkan|evaluasi|simpulkan|kesimpulan|dampak|prediksi|berdasarkan (?:tabel|data|grafik|wacana|bacaan|ilustrasi|kasus)|manakah pernyataan yang (?:tepat|sesuai|benar)|rancang|buktikan|mengkritik|kelemahan|kelebihan)\b/i;
+  /(?:\b(?:mengapa|analisis(?:lah)?|analisislah|bandingkan|evaluasi|simpulkan|kesimpulan|dampak|prediksi|berdasarkan\s+(?:tabel|data|grafik|wacana|bacaan|ilustrasi|kasus)|manakah\s+pernyataan\s+yang\s+(?:tepat|sesuai|benar)|rancang|buktikan|mengkritik|kelemahan|kelebihan|why|analy[sz]e|compare|contrast|evaluate|conclude|conclusion|impact|predict|justify|critique|deduce|infer|based\s+on\s+the\s+(?:table|data|chart|graph|passage|text|case))\b|(?:لماذا|حلل|قارن|قيّم|استنتج|بناءً\s+على|علل|ما\s+أثر|为什么|分析|比較|評価|推論))/iu;
 
 const MOTS_PATTERN =
-  /\b(hitung(?:lah)?|tentukan|terapkan|ubah(?:lah)?|konversi|urutkan|klasifikasikan|kelompokkan|berdasarkan gambar|carilah|selesaikan|hubungan antara|penerapan)\b/i;
+  /(?:\b(?:hitung(?:lah)?|tentukan|terapkan|ubah(?:lah)?|konversi|urutkan|klasifikasikan|kelompokkan|berdasarkan\s+gambar|carilah|selesaikan|hubungan\s+antara|penerapan|calculate|compute|determine|apply|convert|arrange|classify|categorize|solve|demonstrate|illustrate|explain)\b|(?:احسب|حدد|رتب|صنف|طبّق|حوّل|استخرج|计算|求|説明))/iu;
 
 export function detectCognitiveLevel(pertanyaanHtml: string, tipe: QuestionType): CognitiveLevel {
   const plain = stripHtmlToPlainText(pertanyaanHtml);
@@ -197,8 +201,13 @@ function evaluateStructuralQuality(q: Pick<Question, 'tipe' | 'pertanyaanHtml' |
       }
     }
 
-    if (safeOpsi.some((o) => /^[A-E][\.\)\-:]\s+/i.test(String(o || '').trim()))) {
-      temuan.push('Opsi masih mengandung awalan huruf ganda (misal "A. ").');
+    if (
+      safeOpsi.some((o) => {
+        const trimmed = String(o || '').trim();
+        return trimmed.length > 0 && stripMultilingualOptionPrefix(trimmed) !== trimmed;
+      })
+    ) {
+      temuan.push('Opsi masih mengandung awalan huruf/angka ganda (misal "A. " atau "أ. ").');
       score -= 8;
     }
   } else if (q.tipe === 'BENAR_SALAH') {
@@ -459,8 +468,7 @@ export function localVerifyAndFixDrafts(drafts: ParsedQuestionDraft[]): {
         cleanOpsi = ['Benar', 'Salah'];
         changed = true;
       }
-      const kLower = (cleanKeys[0] || '').toLowerCase();
-      const normBS = kLower.includes('salah') ? 'Salah' : 'Benar';
+      const normBS = classifyMultilingualBoolean(cleanKeys[0] || '', true) || 'Benar';
       if (cleanKeys.length !== 1 || cleanKeys[0] !== normBS) {
         cleanKeys = [normBS];
         changed = true;
@@ -471,12 +479,7 @@ export function localVerifyAndFixDrafts(drafts: ParsedQuestionDraft[]): {
         changed = true;
       }
     } else {
-      const stripped = cleanOpsi.map((o) =>
-        String(o || '')
-          .trim()
-          .replace(/^(?:[A-E]|[1-5])[\.\)\-:]\s+/i, '')
-          .trim()
-      );
+      const stripped = cleanOpsi.map((o) => stripMultilingualOptionPrefix(String(o || '').trim()));
       if (stripped.some((s, i) => s !== cleanOpsi[i])) {
         cleanOpsi = stripped;
         changed = true;

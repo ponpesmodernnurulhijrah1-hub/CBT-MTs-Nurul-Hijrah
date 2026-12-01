@@ -115,3 +115,31 @@ test('localVerifyAndFixDrafts strips prefixes, repairs invalid keys, and adds lo
   assert.equal(res.drafts[0].kesulitan, 'Sulit');
   assert.ok(res.drafts[0].pembahasan?.includes('Analisis Lokal'));
 });
+
+test('detectCognitiveLevel and localVerifyAndFixDrafts support English and Arabic questions cleanly', () => {
+  assert.equal(
+    detectCognitiveLevel('<p>Compare and evaluate the impact of deforestation on biodiversity.</p>', 'PG'),
+    'HOTS (C4-C6)'
+  );
+  assert.equal(
+    detectCognitiveLevel('<p dir="rtl">قارن واستنتج أثر التصحر على البيئة!</p>', 'PG'),
+    'HOTS (C4-C6)'
+  );
+  assert.equal(
+    detectCognitiveLevel('<p>Calculate the perimeter of a 5 cm square.</p>', 'PG'),
+    'MOTS (C3)'
+  );
+
+  const arabicFix = localVerifyAndFixDrafts([
+    {
+      tipe: 'BENAR_SALAH',
+      pertanyaanHtml: '<p dir="rtl">الأرض كروية الشكل.</p>',
+      opsi: ['صحيح', 'خطأ'],
+      kunciJawaban: ['خطأ'],
+      bobot: 10,
+    },
+  ]);
+  assert.deepEqual(arabicFix.drafts[0].opsi, ['Benar', 'Salah']);
+  assert.deepEqual(arabicFix.drafts[0].kunciJawaban, ['Salah']);
+});
+

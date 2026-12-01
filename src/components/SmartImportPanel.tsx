@@ -1062,7 +1062,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
               </span>
             </div>
             <p className="mt-0.5 text-xs text-slate-500">
-              Ekstrak soal dari Word/PDF/Foto (tabel, gambar &amp; aksara Arab utuh) atau buat soal otomatis dari topik kurikulum.
+              Ekstrak soal dalam bahasa &amp; aksara apa pun (Indonesia, Inggris, Arab RTL, Daerah, Mandarin/Jepang, Eropa) dari Word/PDF/CSV/Foto dengan tabel &amp; gambar utuh.
             </p>
           </div>
 
@@ -1255,6 +1255,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
               <div
                 ref={pasteEditorRef}
                 contentEditable
+                dir="auto"
                 onPaste={handlePasteImages}
                 onInput={(e) => {
                   isDomTypingRef.current = true;
@@ -1264,7 +1265,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
                     setLastFileMeta(null);
                   }
                 }}
-                data-placeholder="Tempel soal dari Microsoft Word, web, atau screenshot di sini (Ctrl+V)..."
+                data-placeholder="Tempel soal dalam bahasa apa pun dari Microsoft Word, web, CSV, atau screenshot di sini (Ctrl+V)..."
                 className="rich-question-content glass-input min-h-[150px] max-h-[320px] overflow-y-auto rounded-2xl p-3.5 text-sm text-slate-900"
               />
             </div>
@@ -1759,6 +1760,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
                 </div>
 
                 <div
+                  dir="auto"
                   className="rich-question-content text-sm text-slate-900"
                   dangerouslySetInnerHTML={{ __html: d.pertanyaanHtml }}
                 />
@@ -1768,12 +1770,13 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
                     {d.opsi.map((o, oi) => (
                       <div
                         key={oi}
+                        dir="auto"
                         className="glass-subtle rounded-xl px-3 py-2 text-slate-800"
                       >
                         <strong className="font-mono-tabular text-slate-900">
                           {d.tipe === 'BENAR_SALAH' ? '' : `${getOptionLetter(oi)}. `}
                         </strong>
-                        {o}
+                        <span dir="auto">{o}</span>
                       </div>
                     ))}
                   </div>

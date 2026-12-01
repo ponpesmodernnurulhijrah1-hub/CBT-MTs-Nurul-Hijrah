@@ -13,7 +13,7 @@ export function readSourceAppVersion(rootDir: string): string {
   } catch {
     // Fallback below
   }
-  return '2026.12.01-v23';
+  return '2026.12.01-v24';
 }
 
 export function readSourceAppSchemaVersion(rootDir: string): number {

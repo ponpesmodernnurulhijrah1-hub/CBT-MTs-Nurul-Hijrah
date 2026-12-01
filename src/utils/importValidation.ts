@@ -1,6 +1,21 @@
 import type { QuestionType } from '../types/cbt';
 import { getOptionLetter } from './examLogic';
 import { parseCsvTextToRows } from './questionParser';
+import {
+  MULTILINGUAL_EXPLANATION_LABEL_PATTERN,
+  MULTILINGUAL_KEY_LABEL_PATTERN,
+  MULTILINGUAL_OPTION_LETTER_CLASS,
+  MULTILINGUAL_QUESTION_PREFIX_WORDS,
+  MULTILINGUAL_TYPE_LABEL_PATTERN,
+  MULTILINGUAL_WEIGHT_LABEL_PATTERN,
+  classifyMultilingualBoolean,
+  detectMultilingualTabularHeaderColumns,
+  extractMultilingualOptionLetters,
+  isMultilingualBooleanOptionPair,
+  normalizeMultilingualQuestionType,
+  normalizeOptionMarkerToLatin,
+  normalizeUnicodeDigits,
+} from './multilingualQuestionHelpers.ts';
 
 export type ValidationSeverity = 'error' | 'warning';
 
@@ -64,84 +79,15 @@ interface TabularColumnMap {
   pembahasanCol: number;
 }
 
-function normalizeHeaderCell(val: string): string {
-  return String(val || '')
-    .toLowerCase()
-    .replace(/[_-]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 function normalizeTabularType(rawType: string): QuestionType | null {
-  const upper = String(rawType || '')
-    .trim()
-    .toUpperCase()
-    .replace(/[\s\/-]+/g, '_');
-  if (!upper) return null;
-  if (upper === 'PG_KOMPLEKS' || upper === 'PGK' || upper === 'PILIHAN_GANDA_KOMPLEKS') {
-    return 'PG_KOMPLEKS';
-  }
-  if (
-    upper === 'BENAR_SALAH' ||
-    upper === 'BS' ||
-    upper === 'B_S' ||
-    upper === 'TRUE_FALSE' ||
-    upper === 'BENAR_/_SALAH' ||
-    upper === 'BENAR' ||
-    upper === 'SALAH'
-  ) {
-    return 'BENAR_SALAH';
-  }
-  if (upper === 'ESAI' || upper === 'ESSAY' || upper === 'URAIAN') {
-    return 'ESAI';
-  }
-  if (upper === 'PG' || upper === 'PILIHAN_GANDA') {
-    return 'PG';
-  }
-  return null;
+  return normalizeMultilingualQuestionType(rawType);
 }
 
 function extractKeyLettersStrict(rawKey: string): {
   letters: string[];
   invalidTokens: string[];
 } {
-  const cleaned = String(rawKey || '').trim();
-  if (!cleaned) return { letters: [], invalidTokens: [] };
-
-  // Split by comma, semicolon, slash, pipe, ampersand, whitespace, or "dan"
-  const rawTokens = cleaned
-    .split(/[,;/|&\s]+|\bdan\b/i)
-    .map((t) => t.replace(/^[\(\[]+|[\)\]\.]+$/g, '').trim())
-    .filter(Boolean);
-
-  const letters: string[] = [];
-  const invalidTokens: string[] = [];
-
-  for (const tok of rawTokens) {
-    // Allow standalone A-E or "Opsi A" / "Pilihan B"
-    const optMatch = tok.match(/^(?:opsi|pilihan)?\s*([A-Za-z])$/i);
-    if (optMatch) {
-      const upper = optMatch[1].toUpperCase();
-      if (/^[A-E]$/.test(upper)) {
-        if (!letters.includes(upper)) letters.push(upper);
-      } else {
-        invalidTokens.push(tok);
-      }
-      continue;
-    }
-
-    // Compact multi-letter like "AC" or "ABC"
-    if (/^[A-Ea-e]{2,5}$/.test(tok)) {
-      for (const ch of tok.toUpperCase()) {
-        if (!letters.includes(ch)) letters.push(ch);
-      }
-      continue;
-    }
-
-    invalidTokens.push(tok);
-  }
-
-  return { letters, invalidTokens };
+  return extractMultilingualOptionLetters(rawKey, 5);
 }
 
 function truncateSnippet(text: string, maxLen = 90): string | undefined {
@@ -265,67 +211,7 @@ export function parseCsvWithLineNumbers(rawCsv: string): CsvParseWithLinesResult
 }
 
 function detectTabularHeaderColumns(rows: IndexedTableRow[]): TabularColumnMap | null {
-  const maxHeaderSearch = Math.min(rows.length, 4);
-  for (let r = 0; r < maxHeaderSearch; r++) {
-    const cells = rows[r].cells.map(normalizeHeaderCell);
-    if (cells.length < 2) continue;
-
-    let noCol = -1;
-    let pertanyaanCol = -1;
-    let tipeCol = -1;
-    let kunciCol = -1;
-    let bobotCol = -1;
-    let pembahasanCol = -1;
-    const opsiCols = [-1, -1, -1, -1, -1];
-
-    cells.forEach((cell, idx) => {
-      if (!cell) return;
-      if (noCol === -1 && /^(?:no|nomor|no\.?)$/i.test(cell)) {
-        noCol = idx;
-      } else if (
-        pertanyaanCol === -1 &&
-        /^(?:pertanyaan|soal|butir\s+soal|teks\s+soal|question|isi\s+soal)$/i.test(cell)
-      ) {
-        pertanyaanCol = idx;
-      } else if (tipeCol === -1 && /^(?:tipe|tipe\s+soal|jenis|jenis\s+soal|type)$/i.test(cell)) {
-        tipeCol = idx;
-      } else if (
-        kunciCol === -1 &&
-        /^(?:kunci|kunci\s+jawaban|jawaban|jawaban\s+benar|answer(?:\s+key)?|key)$/i.test(cell)
-      ) {
-        kunciCol = idx;
-      } else if (bobotCol === -1 && /^(?:bobot|bobot\s+nilai|skor|poin|score|weight)$/i.test(cell)) {
-        bobotCol = idx;
-      } else if (
-        pembahasanCol === -1 &&
-        /^(?:pembahasan|penjelasan|keterangan|explanation)$/i.test(cell)
-      ) {
-        pembahasanCol = idx;
-      } else {
-        const optMatch = cell.match(/^(?:opsi|pilihan|jawaban|option)?\s*([a-e])$/i);
-        if (optMatch) {
-          const optIdx = optMatch[1].toUpperCase().charCodeAt(0) - 65;
-          if (optIdx >= 0 && optIdx < 5 && opsiCols[optIdx] === -1) {
-            opsiCols[optIdx] = idx;
-          }
-        }
-      }
-    });
-
-    if (pertanyaanCol !== -1) {
-      return {
-        headerRowIdx: r,
-        noCol,
-        pertanyaanCol,
-        tipeCol,
-        opsiCols,
-        kunciCol,
-        bobotCol,
-        pembahasanCol,
-      };
-    }
-  }
-  return null;
+  return detectMultilingualTabularHeaderColumns(rows.map((r) => r.cells));
 }
 
 export function validateTabularRows(
@@ -427,7 +313,7 @@ export function validateTabularRows(
     if (!cells.some(Boolean)) continue;
 
     totalQuestions++;
-    const rawNo = colMap.noCol !== -1 ? String(cells[colMap.noCol] || '').trim() : '';
+    const rawNo = colMap.noCol !== -1 ? normalizeUnicodeDigits(String(cells[colMap.noCol] || '')).trim() : '';
     const parsedNo = /^\d+$/.test(rawNo) ? Number(rawNo) : undefined;
     const questionNumber = parsedNo ?? totalQuestions;
 
@@ -496,7 +382,7 @@ export function validateTabularRows(
 
     // Validate Bobot
     if (colMap.bobotCol !== -1) {
-      const rawBobot = String(cells[colMap.bobotCol] || '').trim();
+      const rawBobot = normalizeUnicodeDigits(String(cells[colMap.bobotCol] || '')).trim();
       if (rawBobot) {
         const numericBobot = Number(rawBobot.replace(',', '.'));
         if (!Number.isFinite(numericBobot) || numericBobot < 1 || numericBobot > 100) {
@@ -525,8 +411,11 @@ export function validateTabularRows(
 
     let effectiveType: QuestionType | null = explicitType;
     if (!effectiveType) {
-      if (filledIndices.length === 0) {
-        effectiveType = /^(?:benar|salah|true|false)$/i.test(rawKey) ? 'BENAR_SALAH' : 'ESAI';
+      const filledTexts = filledIndices.map((idx) => optionSlots[idx]);
+      if (filledIndices.length === 2 && isMultilingualBooleanOptionPair(filledTexts)) {
+        effectiveType = 'BENAR_SALAH';
+      } else if (filledIndices.length === 0) {
+        effectiveType = classifyMultilingualBoolean(rawKey, false) !== null ? 'BENAR_SALAH' : 'ESAI';
       } else if (keyLetters.length > 1) {
         effectiveType = 'PG_KOMPLEKS';
       } else {
@@ -605,21 +494,27 @@ export function validateTabularRows(
       }
     } else if (effectiveType === 'BENAR_SALAH') {
       if (colMap.kunciCol !== -1) {
+        const filledTexts = filledIndices.map((idx) => optionSlots[idx]);
+        const validBooleanLetter =
+          filledIndices.length === 2 &&
+          isMultilingualBooleanOptionPair(filledTexts) &&
+          keyLetters.length === 1 &&
+          invalidTokens.length === 0;
         if (!rawKey) {
           pushIssue({
             severity: 'error',
             lineNumber,
             questionNumber,
             field: 'kunci',
-            message: `Kolom "Kunci Jawaban" tipe BENAR_SALAH masih kosong. Isi dengan "Benar" atau "Salah".`,
+            message: `Kolom "Kunci Jawaban" tipe BENAR_SALAH masih kosong. Isi dengan "Benar"/"Salah" (atau "True"/"False", "صحيح"/"خطأ").`,
           });
-        } else if (!/^(?:benar|salah|true|false|b|s)$/i.test(rawKey)) {
+        } else if (classifyMultilingualBoolean(rawKey, true) === null && !validBooleanLetter) {
           pushIssue({
             severity: 'error',
             lineNumber,
             questionNumber,
             field: 'kunci',
-            message: `Kunci Jawaban "${rawKey}" tidak valid untuk tipe BENAR_SALAH. Gunakan "Benar" atau "Salah".`,
+            message: `Kunci Jawaban "${rawKey}" tidak valid untuk tipe BENAR_SALAH. Gunakan "Benar"/"Salah" (atau "True"/"False").`,
             snippet: rawKey,
           });
         }
@@ -669,7 +564,12 @@ function normalizeHtmlWithOrderedListsToLines(html: string): IndexedTextLine[] {
     let idx = 0;
     return inner.replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, (_li, body: string) => {
       const cleanBody = body.trim();
-      if (/^(?:\d{1,3}[\.\)]|[A-Ea-e][\.\)])\s/.test(cleanBody.replace(/<[^>]+>/g, '').trim())) {
+      if (
+        new RegExp(
+          `^(?:[0-9٠-٩۰-۹０-９]{1,3}(?:[.)]|\\u3001|\\uFF0E)|${MULTILINGUAL_OPTION_LETTER_CLASS}(?:[.):-]|\\u3001|\\uFF0E))\\s*`,
+          'u'
+        ).test(cleanBody.replace(/<[^>]+>/g, '').trim())
+      ) {
         return `<p>${cleanBody}</p>`;
       }
       const prefix = isAlpha ? `${getOptionLetter(idx)}. ` : `${idx + 1}. `;
@@ -681,6 +581,7 @@ function normalizeHtmlWithOrderedListsToLines(html: string): IndexedTextLine[] {
   // Replace block boundaries and <br> with newlines while keeping <table> readable
   const withBreaks = prepared
     .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<(?:p|div|li|tr|h[1-6]|blockquote)\b[^>]*>/gi, '\n')
     .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote)>/gi, '\n')
     .replace(/<t[dh]\b[^>]*>/gi, ' ')
     .replace(/<\/t[dh]>/gi, ' | ')
@@ -728,13 +629,21 @@ function extractBankTablesFromHtml(html: string): IndexedTableRow[][] {
   return bankTables;
 }
 
-const QUESTION_START_REGEX =
-  /^(?:(?:soal\s*(?:no\.?|nomor)?\s*)(\d{1,3})(?:\s*[\.\)\:\-])?|(\d{1,3})\s*[\.\)])(?:\s+(.*))?$/i;
-const OPTION_LINE_REGEX = /^\(?([A-Ea-e])[\.\)\]]\s*(.*)$/;
-const TIPE_LINE_REGEX = /^tipe(?:\s+soal)?\s*[:=]\s*(.*)$/i;
-const BOBOT_LINE_REGEX = /^bobot(?:\s+nilai)?\s*[:=]\s*(.*)$/i;
-const KEY_LINE_REGEX = /^(?:kunci\s*jawaban|kunci|jawaban(?:\s+benar)?)\s*[:=]\s*(.*)$/i;
-const PEMBAHASAN_LINE_REGEX = /^(?:pembahasan|penjelasan)\s*[:=]\s*(.*)$/i;
+const QUESTION_START_REGEX = new RegExp(
+  `^(?:(?:${MULTILINGUAL_QUESTION_PREFIX_WORDS})\\s*([0-9٠-٩۰-۹０-９]{1,3})(?:\\s*[.):：-])?|\\(?([0-9٠-٩۰-۹０-９]{1,3})\\s*[.)\\u3001\\uFF0E]|第([0-9٠-٩۰-۹０-９]{1,3})题|問([0-9٠-٩۰-۹０-９]{1,3}))(?:\\s+(.*))?$`,
+  'iu'
+);
+const OPTION_LINE_REGEX = new RegExp(
+  `^\\(?(${MULTILINGUAL_OPTION_LETTER_CLASS})\\s*(?:[.)\\]:-]\\s+|[\\u3001\\uFF0E\\uFF09]\\s*)(.*)$`,
+  'u'
+);
+const TIPE_LINE_REGEX = new RegExp(`^${MULTILINGUAL_TYPE_LABEL_PATTERN}\\s*[:=：]\\s*(.*)$`, 'iu');
+const BOBOT_LINE_REGEX = new RegExp(`^${MULTILINGUAL_WEIGHT_LABEL_PATTERN}\\s*[:=：]\\s*(.*)$`, 'iu');
+const KEY_LINE_REGEX = new RegExp(`^${MULTILINGUAL_KEY_LABEL_PATTERN}\\s*[:=：]\\s*(.*)$`, 'iu');
+const PEMBAHASAN_LINE_REGEX = new RegExp(
+  `^${MULTILINGUAL_EXPLANATION_LABEL_PATTERN}\\s*[:=：]\\s*(.*)$`,
+  'iu'
+);
 
 export function validateDocumentLines(
   lines: IndexedTextLine[],
@@ -761,11 +670,15 @@ export function validateDocumentLines(
     return finalizeReport(formatKind, 0, issues);
   }
 
-  // Detect optional consolidated answer key block in the back half of the document
+  // Detect optional consolidated answer key block in the back half of the document (any language)
   const consolidatedKeyNums = new Set<number>();
   let keySectionStartLineIdx = -1;
   for (let i = Math.floor(lines.length * 0.45); i < lines.length; i++) {
-    if (/^(?:kunci\s*jawaban(?:\s+lengkap)?|lembar\s+kunci|daftar\s+kunci)\s*[:\-]?\s*$/i.test(lines[i].text)) {
+    if (
+      /^(?:kunci\s*jawaban(?:\s+lengkap)?|lembar\s+kunci|daftar\s+kunci|answer\s+keys?|marking\s+scheme|solutions?|corrig[ée]|clave\s+de\s+respuestas|l[öo]sungen|cevap\s+anahtari|مفتاح\s+الإجاب(?:ة|ات)|الإجابات\s+(?:الصحيحة|النموذجية)|参考答案|解答|正答)\s*[:\-：]?\s*$/iu.test(
+        lines[i].text
+      )
+    ) {
       keySectionStartLineIdx = i;
       break;
     }
@@ -773,7 +686,10 @@ export function validateDocumentLines(
   const bodyLines = keySectionStartLineIdx !== -1 ? lines.slice(0, keySectionStartLineIdx) : lines;
   if (keySectionStartLineIdx !== -1) {
     for (let i = keySectionStartLineIdx + 1; i < lines.length; i++) {
-      const m = lines[i].text.match(/^(\d{1,3})\s*[\.\)\:\-]\s*\S+/);
+      const normLine = normalizeUnicodeDigits(lines[i].text);
+      const m = normLine.match(
+        new RegExp(`^(?:(?:${MULTILINGUAL_QUESTION_PREFIX_WORDS})\\s*)?(\\d{1,3})\\s*[.):：-]\\s*\\S+`, 'iu')
+      );
       if (m) consolidatedKeyNums.add(Number(m[1]));
     }
   }
@@ -782,7 +698,7 @@ export function validateDocumentLines(
     questionNumber: number;
     startLine: number;
     stemLines: IndexedTextLine[];
-    optionLines: Array<{ letter: string; text: string; lineNumber: number }>;
+    optionLines: Array<{ letter: string; rawMarker: string; text: string; lineNumber: number }>;
     tipeLine?: { value: string; lineNumber: number };
     bobotLine?: { value: string; lineNumber: number };
     keyLine?: { value: string; lineNumber: number };
@@ -796,8 +712,9 @@ export function validateDocumentLines(
   for (const line of bodyLines) {
     const qMatch = line.text.match(QUESTION_START_REGEX);
     if (qMatch && !insideEssayRubric) {
-      const num = Number(qMatch[1] ?? qMatch[2]);
-      const rest = (qMatch[3] || '').trim();
+      const rawNumStr = qMatch[1] || qMatch[2] || qMatch[3] || qMatch[4] || '';
+      const num = Number(normalizeUnicodeDigits(rawNumStr));
+      const rest = (qMatch[5] || '').trim();
       if (num >= 1 && num <= 250) {
         if (currentBlock) blocks.push(currentBlock);
         currentBlock = {
@@ -843,12 +760,16 @@ export function validateDocumentLines(
 
     const optM = line.text.match(OPTION_LINE_REGEX);
     if (optM && !currentBlock.keyLine) {
-      currentBlock.optionLines.push({
-        letter: optM[1].toUpperCase(),
-        text: optM[2].trim(),
-        lineNumber: line.lineNumber,
-      });
-      continue;
+      const normalizedLetter = normalizeOptionMarkerToLatin(optM[1], false);
+      if (normalizedLetter) {
+        currentBlock.optionLines.push({
+          letter: normalizedLetter,
+          rawMarker: optM[1],
+          text: optM[2].trim(),
+          lineNumber: line.lineNumber,
+        });
+        continue;
+      }
     }
 
     if (!currentBlock.keyLine && currentBlock.optionLines.length === 0) {
@@ -924,7 +845,7 @@ export function validateDocumentLines(
     }
 
     if (block.bobotLine) {
-      const bVal = block.bobotLine.value;
+      const bVal = normalizeUnicodeDigits(block.bobotLine.value);
       const bNum = Number(bVal.replace(',', '.'));
       if (!bVal || !Number.isFinite(bNum) || bNum < 1 || bNum > 100) {
         pushIssue({
@@ -932,8 +853,8 @@ export function validateDocumentLines(
           lineNumber: block.bobotLine.lineNumber,
           questionNumber: qNum,
           field: 'bobot',
-          message: `Nilai Bobot "${bVal || '(kosong)'}" harus berupa angka 1–100.`,
-          snippet: `Bobot: ${bVal}`,
+          message: `Nilai Bobot "${block.bobotLine.value || '(kosong)'}" harus berupa angka 1–100.`,
+          snippet: `Bobot: ${block.bobotLine.value}`,
         });
       }
     }
@@ -951,8 +872,8 @@ export function validateDocumentLines(
           lineNumber: opt.lineNumber,
           questionNumber: qNum,
           field: 'opsi',
-          message: `Isi pilihan opsi "${opt.letter}." pada Soal #${qNum} masih kosong.`,
-          snippet: `${opt.letter}.`,
+          message: `Isi pilihan opsi "${opt.rawMarker}." pada Soal #${qNum} masih kosong.`,
+          snippet: `${opt.rawMarker}.`,
         });
       }
 
@@ -962,16 +883,15 @@ export function validateDocumentLines(
           lineNumber: opt.lineNumber,
           questionNumber: qNum,
           field: 'opsi',
-          message: `Urutan opsi melompat ke "${opt.letter}." pada Soal #${qNum} (seharusnya "${expectedLetter}.").`,
-          snippet: truncateSnippet(`${opt.letter}. ${opt.text}`),
+          message: `Urutan opsi melompat ke "${opt.rawMarker}." pada Soal #${qNum} (seharusnya "${expectedLetter}.").`,
+          snippet: truncateSnippet(`${opt.rawMarker}. ${opt.text}`),
         });
       }
     }
 
     const isBenarSalahByOpts =
       seenLetters.length === 2 &&
-      block.optionLines.some((o) => /^benar$/i.test(o.text)) &&
-      block.optionLines.some((o) => /^salah$/i.test(o.text));
+      isMultilingualBooleanOptionPair(block.optionLines.map((o) => o.text));
 
     let effectiveType: QuestionType | null = explicitType;
     if (!effectiveType) {
@@ -980,6 +900,8 @@ export function validateDocumentLines(
       } else if (block.optionLines.length > 0) {
         const keyInfo = block.keyLine ? extractKeyLettersStrict(block.keyLine.value) : null;
         effectiveType = keyInfo && keyInfo.letters.length > 1 ? 'PG_KOMPLEKS' : 'PG';
+      } else if (block.keyLine && classifyMultilingualBoolean(block.keyLine.value, false) !== null) {
+        effectiveType = 'BENAR_SALAH';
       } else {
         effectiveType = 'ESAI';
       }
@@ -1052,21 +974,24 @@ export function validateDocumentLines(
     } else if (effectiveType === 'BENAR_SALAH') {
       if (block.keyLine) {
         const rawKey = block.keyLine.value;
+        const bsKeyLetters = isBenarSalahByOpts ? extractKeyLettersStrict(rawKey) : null;
+        const validBsLetter =
+          Boolean(bsKeyLetters && bsKeyLetters.letters.length === 1 && bsKeyLetters.invalidTokens.length === 0);
         if (!rawKey) {
           pushIssue({
             severity: 'error',
             lineNumber: block.keyLine.lineNumber,
             questionNumber: qNum,
             field: 'kunci',
-            message: `Baris "Kunci Jawaban:" untuk Soal #${qNum} (BENAR_SALAH) masih kosong. Isi dengan "Benar" atau "Salah".`,
+            message: `Baris "Kunci Jawaban:" untuk Soal #${qNum} (BENAR_SALAH) masih kosong. Isi dengan "Benar"/"Salah" atau "True"/"False".`,
           });
-        } else if (!/^(?:benar|salah|true|false|b|s)$/i.test(rawKey)) {
+        } else if (classifyMultilingualBoolean(rawKey, true) === null && !validBsLetter) {
           pushIssue({
             severity: 'error',
             lineNumber: block.keyLine.lineNumber,
             questionNumber: qNum,
             field: 'kunci',
-            message: `Kunci Jawaban "${rawKey}" pada Soal #${qNum} tidak valid untuk BENAR_SALAH. Gunakan "Benar" atau "Salah".`,
+            message: `Kunci Jawaban "${rawKey}" pada Soal #${qNum} tidak valid untuk BENAR_SALAH. Gunakan "Benar"/"Salah" (atau "True"/"False").`,
             snippet: `Kunci Jawaban: ${rawKey}`,
           });
         }

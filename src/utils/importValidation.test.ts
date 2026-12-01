@@ -152,3 +152,45 @@ test('Word automatic <ol><li> numbered questions validate cleanly without false 
   assert.equal(report.totalDetectedQuestions, 1);
   assert.equal(report.errorCount, 0);
 });
+
+test('multilingual CSV and Arabic/English document templates validate cleanly without false language errors', () => {
+  const englishCsv = [
+    'No,Type,Question,Option A,Option B,Option C,Option D,Answer Key,Weight,Explanation',
+    '1,Multiple Choice,"What is the chemical symbol for gold?",Ag,Au,Fe,Cu,B,10,Au stands for Aurum.',
+    '2,True/False,"Light travels faster than sound.",,,,,True,10,Speed of light > speed of sound.',
+    '3,Multiple Select,"Pick prime numbers:",2,4,5,9,"A and C",15,2 and 5 are prime.',
+  ].join('\n');
+
+  const csvReport = validateImportedContent({ rawCsvText: englishCsv, fileName: 'english_science.csv' });
+  assert.equal(csvReport.isValid, true);
+  assert.equal(csvReport.totalDetectedQuestions, 3);
+  assert.equal(csvReport.errorCount, 0);
+  assert.equal(csvReport.warningCount, 0);
+
+  const arabicDoc = [
+    '<p dir="rtl">١. أَيْنَ تَقَعُ الكَعْبَةُ المُشَرَّفَةُ؟</p>',
+    '<p dir="rtl">أ. مَكَّةُ المُكَرَّمَةُ</p>',
+    '<p dir="rtl">ب. المَدِينَةُ المُنَوَّرَةُ</p>',
+    '<p dir="rtl">ج. القُدْسُ</p>',
+    '<p dir="rtl">د. الرِّيَاضُ</p>',
+    '<p dir="rtl">الإجابة الصحيحة: أ</p>',
+    '<p dir="rtl">٢. الصَّلَاةُ عِمَادُ الدِّينِ.</p>',
+    '<p dir="rtl">النوع: صواب وخطأ</p>',
+    '<p dir="rtl">الإجابة: صحيح</p>',
+  ].join('\n');
+
+  const docReport = validateImportedContent({ htmlOrText: arabicDoc, fileName: 'arabic_exam.docx' });
+  assert.equal(docReport.isValid, true);
+  assert.equal(docReport.totalDetectedQuestions, 2);
+  assert.equal(docReport.errorCount, 0);
+  assert.equal(docReport.warningCount, 0);
+
+  const contentEditableHtml =
+    '١. مَا عَاصِمَةُ المَمْلَكَةِ العَرَبِيَّةِ السُّعُودِيَّةِ؟<div>أ. جَدَّةُ</div><div>ب. الرِّيَاضُ</div><div>ج. مَكَّةُ</div><div>د. الدَّمَّامُ</div><div>الإجابة الصحيحة: ب</div>';
+  const editableReport = validateImportedContent({ htmlOrText: contentEditableHtml });
+  assert.equal(editableReport.isValid, true);
+  assert.equal(editableReport.totalDetectedQuestions, 1);
+  assert.equal(editableReport.errorCount, 0);
+  assert.equal(editableReport.warningCount, 0);
+});
+

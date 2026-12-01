@@ -137,18 +137,19 @@ const QUESTION_ARRAY_SCHEMA: Schema = {
       pertanyaanHtml: {
         type: Type.STRING,
         description:
-          'Badan soal lengkap dalam HTML bersih (pertahankan table, img, bold, italic, sub/sup)',
+          'Badan soal lengkap dalam HTML bersih dalam BAHASA & AKSARA ASLI dokumen sumber (jangan diterjemahkan; pertahankan table, img, bold, italic, sub/sup, harakat Arab, dan <p dir="rtl"> untuk teks RTL)',
       },
       opsi: {
         type: Type.ARRAY,
         items: { type: Type.STRING },
-        description: 'Daftar teks opsi jawaban bersih tanpa awalan A./B./C.',
+        description:
+          'Daftar teks opsi jawaban bersih dalam bahasa/aksara asli tanpa awalan A./B./C./أ./ب./1./(A)',
       },
       kunciJawaban: {
         type: Type.ARRAY,
         items: { type: Type.STRING },
         description:
-          'Huruf kunci (misal ["A"] atau ["A","C"]), atau ["Benar"]/["Salah"], atau pedoman esai',
+          'Huruf indeks kunci kanonik (misal ["A"] atau ["A","C"]; opsi Arab أ/ب/ج/د dipetakan berurutan menjadi ["A"]/["B"]/["C"]/["D"]), atau ["Benar"]/["Salah"] untuk Benar-Salah (True-False/صواب-خطأ), atau rubrik jawaban dalam bahasa soal untuk ESAI',
       },
       bobot: {
         type: Type.NUMBER,
@@ -160,7 +161,7 @@ const QUESTION_ARRAY_SCHEMA: Schema = {
       },
       pembahasan: {
         type: Type.STRING,
-        description: 'Penjelasan singkat dan jelas mengapa kunci jawaban tersebut benar',
+        description: 'Penjelasan singkat 1 kalimat dalam bahasa yang sama dengan bahasa soal',
       },
     },
     required: ['tipe', 'pertanyaanHtml', 'opsi', 'kunciJawaban'],
@@ -715,11 +716,12 @@ app.post('/api/gemini/parse-questions', async (req, res) => {
         ? `Format sumber terdeteksi otomatis: ${String(sourceFormat).toUpperCase()}. `
         : '';
     const systemInstruction =
-      'Anda adalah pakar ekstraktor & konverter soal CBT madrasah MTs Nurul Hijrah yang sangat cerdas dan mampu memahami SEGALA FORMAT dokumen. ' +
+      'Anda adalah pakar ekstraktor & konverter soal CBT multibahasa universal yang mampu membaca dan mengekstrak soal dalam BAHASA DAN AKSARA APA PUN (Indonesia, Inggris, Arab berharakat/RTL, Jawa/Sunda/daerah, Jepang/Mandarin/Korea, Prancis/Jerman/Spanyol/Turki, hingga notasi matematika/sains) serta SEGALA FORMAT dokumen. ' +
       formatHint +
-      'Anda mampu membaca soal dari: HTML Microsoft Word (<ol>/<li>, nested list, tabel tata letak 2 kolom), Excel/CSV/TSV berbentuk tabel baris-kolom (Kolom Soal | Opsi A-E | Kunci), PDF teks maupun foto/scan dokumen, Markdown, JSON/XML, RTF, hingga teks mentah TANPA penomoran atau teks dengan nomor Romawi/Arab-Latin, opsi sebaris (a. ... b. ... c. ...), kunci jawaban di akhir dokumen ("Kunci Jawaban"), maupun tanda bintang/bold pada jawaban benar. ' +
-      'Selalu pertahankan HTML tabel DATA soal (<table>, <thead>, <tbody>, <tr>, <th>, <td>), tag gambar (<img src="__CBT_IMG_...">), pemformatan <b>/<strong>/<i>/<sub>/<sup>, aksara Arab berharakat, serta simbol matematika. ' +
-      'Opsi jawaban WAJIB bersih tanpa awalan A./B./C./1. dan berurutan A=opsi[0], B=opsi[1], C=opsi[2], D=opsi[3], E=opsi[4]. Pastikan huruf pada kunciJawaban PERSIS menunjuk indeks jawaban yang benar.';
+      'ATURAN BAHASA WAJIB: Pertahankan 100% bahasa asli, ejaan, aksara, diakritik, harakat Arab, dan tanda baca pada pertanyaanHtml dan opsi — DILARANG menerjemahkan soal ke bahasa lain. Untuk paragraf/tabel berbahasa RTL (Arab, Urdu, Ibrani), pertahankan atau tambahkan atribut dir="rtl" pada tag <p>/<div dir="rtl">. ' +
+      'Anda mampu membaca soal dari: HTML Microsoft Word (<ol>/<li>, nested list, tabel tata letak 2 kolom), Excel/CSV/TSV berbentuk tabel dengan header bahasa apa pun, PDF teks maupun foto/scan dokumen, Markdown, JSON/XML, RTF, hingga teks mentah dengan penomoran Latin (1., (1), Question 1), Arab-Indik (١., ٢.), CJK (第1题, 1、), atau tanpa penomoran, opsi sebaris/bertingkat (A./B./C., أ./ب./ج., ١./٢./٣., ア/イ/ウ), kunci jawaban di akhir dokumen (Kunci Jawaban / Answer Key / مفتاح الإجابة / 答案), maupun tanda bintang/bold. ' +
+      'Selalu pertahankan HTML tabel DATA soal (<table>, <thead>, <tbody>, <tr>, <th>, <td>), tag gambar (<img src="__CBT_IMG_...">), dan <b>/<strong>/<i>/<sub>/<sup>. ' +
+      'Opsi jawaban WAJIB bersih tanpa awalan (hapus A./B./أ./ب./1./Ａ.) dan dipetakan berurutan menjadi opsi[0]=A, opsi[1]=B, opsi[2]=C, opsi[3]=D, opsi[4]=E. Konversikan huruf kunci non-Latin ke huruf indeks kanonik A..E (misal أ→A, ب→B, ج→C, د→D, هـ→E), atau ["Benar"]/["Salah"] untuk tipe True-False/Benar-Salah/صواب-خطأ/Vrai-Faux. Tulis pembahasan dalam bahasa yang sama dengan bahasa soal.';
 
     const allExtracted: ParsedQuestionDraft[] = [];
     let primaryModelUsed = 'gemini-3.1-flash-lite';
@@ -738,15 +740,16 @@ app.post('/api/gemini/parse-questions', async (req, res) => {
         parts: [
           ...imageParts,
           {
-            text: `Ekstrak seluruh butir soal ujian (Mata Pelajaran: ${mataPelajaran}) dari kombinasi teks dokumen dan gambar halaman terlampir secara lengkap, tidak duplikat, dan presisi.
+            text: `Ekstrak seluruh butir soal ujian dalam bahasa & aksara asli dokumen (Mata Pelajaran: ${mataPelajaran}) dari kombinasi teks dokumen dan gambar halaman terlampir secara lengkap, tidak duplikat, dan presisi.
 Aturan wajib:
-1. Gunakan gambar halaman sebagai acuan visual (tata letak 2 kolom, tabel, rumus pecahan, grafik, atau aksara Arab), dan gunakan teks dokumen di bawah untuk akurasi ejaan.
-2. Rekonstruksi tabel data soal ke HTML <table><thead>...<tbody>...</table>. Pertahankan gambar inline (<img src="__CBT_IMG_...">), <sub>/<sup>, dan aksara Arab.
-3. Pisahkan tiap soal menjadi objek terpisah, bersihkan opsi dari prefix A./B./C. (A=opsi[0], B=opsi[1], dst), klasifikasikan tipe secara akurat ("PG", "PG_KOMPLEKS", "BENAR_SALAH", "ESAI").
-4. ${
+1. Pertahankan BAHASA ASLI dokumen (Indonesia, Inggris, Arab berharakat, CJK, Eropa, atau campuran) tanpa menerjemahkannya; gunakan dir="rtl" pada <p dir="rtl"> untuk teks Arab/RTL.
+2. Gunakan gambar halaman sebagai acuan visual (tata letak 2 kolom, tabel, rumus pecahan, grafik, atau aksara non-Latin), dan gunakan teks dokumen di bawah untuk akurasi ejaan.
+3. Rekonstruksi tabel data soal ke HTML <table><thead>...<tbody>...</table>. Pertahankan gambar inline (<img src="__CBT_IMG_...">) dan <sub>/<sup>.
+4. Pisahkan tiap soal menjadi objek terpisah, bersihkan opsi dari prefix apa pun (A./B./C./أ./ب./1.), petakan berurutan opsi[0]=A..opsi[4]=E, klasifikasikan tipe secara akurat ("PG", "PG_KOMPLEKS", "BENAR_SALAH", "ESAI").
+5. ${
               autoSolveMissingKeys
-                ? 'Ekstrak kunci jawaban jika tertera, atau analisis soal secara cermat untuk mengisi kunciJawaban yang tepat beserta pembahasan ringkas 1 kalimat dan tingkat kesulitan.'
-                : 'Ekstrak kunci jawaban jika tertulis di dokumen atau gambar.'
+                ? 'Ekstrak kunci jawaban jika tertera (ubah penanda non-Latin seperti أ/ب/ج/د ke indeks kanonik A/B/C/D atau True/صحيح→Benar, False/خطأ→Salah), atau analisis soal secara cermat untuk mengisi kunciJawaban yang tepat beserta pembahasan 1 kalimat dalam bahasa soal dan tingkat kesulitan.'
+                : 'Ekstrak kunci jawaban jika tertulis di dokumen atau gambar dan petakan tepat ke huruf indeks A..E atau Benar/Salah.'
             }
 
 Teks Dokumen Pendukung:
@@ -770,20 +773,21 @@ ${chunks[0]}`,
         for (let i = 0; i < chunks.length; i++) {
           if (i > 0) await sleep(120);
           const chunkText = chunks[i];
-          const promptText = `Ekstrak seluruh butir soal ujian (Mata Pelajaran: ${mataPelajaran}, Bagian ${i + 1} dari ${chunks.length}) dari konten sumber berformat apa pun di bawah ini.
+          const promptText = `Ekstrak seluruh butir soal ujian dalam bahasa & aksara asli sumber (Mata Pelajaran: ${mataPelajaran}, Bagian ${i + 1} dari ${chunks.length}) dari konten berikut.
 
 Aturan wajib:
-1. Deteksi soal dalam format apa saja: bernomor (1., (1), 1), Soal 1, I., ١.), TIDAK bernomor/paragraf terpisah, tabel spreadsheet/Excel/HTML (baris berisi soal & opsi), daftar Word <ol>/<li>, opsi vertikal maupun sebaris ("A. ... B. ... C. ..."), hingga format Benar/Salah atau Uraian/Isian.
-2. Pertahankan seluruh tag HTML tabel DATA soal (<table>...</table>), gambar (<img src="__CBT_IMG_...">), bacaan stimulus, daftar pernyataan di badan soal, aksara Arab, serta <sub>/<sup> di dalam pertanyaanHtml! JANGAN ubah placeholder __CBT_IMG_N__.
-3. Jika ada tabel tata letak khusus opsi atau kolom spreadsheet A/B/C/D, ekstrak menjadi array opsi bersih (tanpa huruf awalan A./B./C.) dan hapus opsi tersebut dari pertanyaanHtml.
-4. Jika ada bagian "Kunci Jawaban" di akhir atau kolom Kunci pada tabel, cocokkan ke soal terkait dan JANGAN jadikan bagian Kunci Jawaban sebagai soal terpisah.
-5. Klasifikasikan tipe secara akurat: "PG" (1 jawaban benar), "PG_KOMPLEKS" (>1 jawaban benar), "BENAR_SALAH" (opsi ["Benar", "Salah"]), atau "ESAI".
-6. ${
+1. Pertahankan 100% BAHASA & AKSARA ASLI soal dan opsi (Indonesia, Inggris, Arab berharakat, Jawa/Sunda, Mandarin/Jepang/Korea, Eropa, dll) — JANGAN diterjemahkan! Gunakan <p dir="rtl"> untuk paragraf Arab/RTL.
+2. Deteksi soal dalam format & bahasa apa saja: bernomor (1., (1), 1), Soal 1, Question 1, ١., 第1题), TIDAK bernomor/paragraf terpisah, tabel spreadsheet/Excel/HTML berbahasa apa pun, daftar Word <ol>/<li>, opsi vertikal maupun sebaris ("A. ... B. ...", "أ. ... ب. ..."), hingga format Benar/Salah (True/False, صواب/خطأ, Vrai/Faux) atau Esai/Uraian.
+3. Pertahankan seluruh tag HTML tabel DATA soal (<table>...</table>), gambar (<img src="__CBT_IMG_...">), bacaan stimulus, daftar pernyataan di badan soal, harakat Arab, serta <sub>/<sup> di dalam pertanyaanHtml! JANGAN ubah placeholder __CBT_IMG_N__.
+4. Jika ada tabel tata letak khusus opsi atau kolom spreadsheet opsi, ekstrak menjadi array opsi bersih (tanpa huruf/angka awalan A./B./أ./ب./1.) dan hapus opsi tersebut dari pertanyaanHtml.
+5. Jika ada bagian Kunci Jawaban di akhir dokumen (Kunci Jawaban / Answer Key / مفتاح الإجابة / 答案) atau kolom Kunci pada tabel, cocokkan ke soal terkait dan JANGAN jadikan bagian Kunci sebagai soal terpisah.
+6. Klasifikasikan tipe secara akurat: "PG" (1 jawaban benar), "PG_KOMPLEKS" (>1 jawaban benar), "BENAR_SALAH" (opsi ["Benar", "Salah"]), atau "ESAI".
+7. ${
             autoSolveMissingKeys
-              ? 'Ekstrak kunci jawaban jika tertulis dan verifikasi posisinya (A=opsi[0], B=opsi[1], dst); JIKA dokumen belum mencantumkan kunci jawaban, analisis soalnya secara cerdas dan isikan kunciJawaban (huruf indeks yang tepat) beserta pembahasan singkat 1 kalimat!'
-              : 'Ekstrak kunci jawaban sesuai teks sumber (pastikan huruf kunci cocok tepat dengan indeks opsi: A=opsi[0], B=opsi[1], dst).'
+              ? 'Ekstrak kunci jawaban jika tertulis dan petakan ke indeks kanonik A..E (atau Benar/Salah); JIKA dokumen belum mencantumkan kunci jawaban, analisis soalnya secara cerdas dan isikan kunciJawaban (huruf indeks yang tepat) beserta pembahasan singkat 1 kalimat dalam bahasa yang sama dengan soal!'
+              : 'Ekstrak kunci jawaban sesuai teks sumber dan petakan tepat ke huruf indeks A..E (opsi[0]=A, opsi[1]=B, dst).'
           }
-7. Isikan tingkat kesulitan ("Mudah" | "Sedang" | "Sulit") dan pembahasan 1 kalimat ringkas.
+8. Isikan tingkat kesulitan ("Mudah" | "Sedang" | "Sulit") dan pembahasan 1 kalimat ringkas dalam bahasa soal.
 
 Konten Sumber:
 ${chunkText}`;
@@ -822,15 +826,16 @@ ${chunkText}`;
                 },
               },
               {
-                text: `Baca dan ekstrak seluruh butir soal ujian (Mata Pelajaran: ${mataPelajaran}) dari gambar / foto / halaman scan terlampir secara lengkap dan presisi dalam format apa pun yang terlihat pada gambar.
+                text: `Baca dan ekstrak seluruh butir soal ujian dalam bahasa & aksara asli gambar (Mata Pelajaran: ${mataPelajaran}) dari gambar / foto / halaman scan terlampir secara lengkap dan presisi dalam format apa pun yang terlihat pada gambar.
 Aturan:
-1. Jika terdapat tabel pada gambar, rekonstruksi menjadi tag HTML <table><thead>...<tbody>...</table> yang rapi di dalam pertanyaanHtml.
-2. Pertahankan aksara Arab, rumus, pecahan, pangkat (<sup>/<sub>), dan tanda baca secara akurat.
-3. Pisahkan setiap butir soal (meski 2 kolom, bertabel, atau tulisan tangan/ketikan), bersihkan opsi dari prefix A./B./C. (A=opsi[0], B=opsi[1], dst), deteksi tipe (PG, PG_KOMPLEKS, BENAR_SALAH, ESAI).
-4. ${
+1. Pertahankan BAHASA ASLI soal & opsi (Arab berharakat, Inggris, Mandarin, Jepang, Korea, Eropa, Indonesia, atau daerah) — JANGAN diterjemahkan! Gunakan <p dir="rtl"> untuk teks Arab/RTL.
+2. Jika terdapat tabel pada gambar, rekonstruksi menjadi tag HTML <table><thead>...<tbody>...</table> yang rapi di dalam pertanyaanHtml.
+3. Pertahankan aksara non-Latin, harakat, rumus, pecahan, pangkat (<sup>/<sub>), dan tanda baca secara akurat.
+4. Pisahkan setiap butir soal (meski 2 kolom, bertabel, tulisan tangan, atau ketikan), bersihkan opsi dari prefix (A./B./أ./ب./1.) dan petakan berurutan ke opsi[0]=A..opsi[4]=E, deteksi tipe (PG, PG_KOMPLEKS, BENAR_SALAH, ESAI).
+5. ${
                   autoSolveMissingKeys
-                    ? 'Jika kunci jawaban tidak tertulis pada gambar, kerjakan soal secara teliti untuk mengisi kunciJawaban terbaik (huruf indeks yang tepat) beserta pembahasan 1 kalimat dan tingkat kesulitan.'
-                    : 'Ekstrak kunci jawaban jika tertera pada gambar.'
+                    ? 'Jika kunci jawaban tidak tertulis pada gambar, kerjakan soal secara teliti untuk mengisi kunciJawaban terbaik (huruf indeks kanonik A..E atau Benar/Salah) beserta pembahasan 1 kalimat dalam bahasa soal dan tingkat kesulitan.'
+                    : 'Ekstrak kunci jawaban jika tertera pada gambar dan petakan tepat ke huruf indeks A..E atau Benar/Salah.'
                 }`,
               },
             ],
@@ -949,15 +954,15 @@ Spesifikasi:
     }
 
 Aturan Penulisan Wajib:
-1. Untuk Mata Pelajaran keagamaan/Arab (Al-Qur'an Hadis, Bahasa Arab, Akidah Akhlak, Fikih, SKI), sertakan kutipan ayat/hadis/istilah Arab berharakat yang benar jika relevan.
-2. Opsi jawaban PG/PG_KOMPLEKS berisi 4 pilihan (atau 5 bila perlu) yang masuk akal, setara panjangnya, dan TIDAK mengandung awalan "A. ", "B. ", "C. ".
+1. Gunakan bahasa yang sesuai dengan mata pelajaran dan topik input (misalnya Bahasa Inggris jika topik/mapel Bahasa Inggris, Bahasa Arab berharakat dengan <p dir="rtl"> jika topik/mapel Bahasa Arab, Bahasa Jawa/daerah atau bahasa lain jika diminta, serta Bahasa Indonesia baku untuk mapel umum). Untuk mata pelajaran keagamaan/Arab, sertakan kutipan ayat/hadis/istilah Arab berharakat yang benar bila relevan.
+2. Opsi jawaban PG/PG_KOMPLEKS berisi 4 pilihan (atau 5 bila perlu) yang masuk akal, setara panjangnya, dan TIDAK mengandung awalan "A. ", "B. ", "أ. ", atau angka.
 3. Pastikan kunciJawaban 100% akurat secara keilmuan: ["A"]..["D"] untuk PG, ["A","C"] untuk PG_KOMPLEKS, ["Benar"] atau ["Salah"] untuk BENAR_SALAH, dan rubrik jawaban lengkap untuk ESAI.
-4. Sertakan pembahasan ringkas dan tingkat kesulitan ("Mudah", "Sedang", atau "Sulit") di setiap soal.`;
+4. Sertakan pembahasan ringkas (dalam bahasa yang sama dengan soal) dan tingkat kesulitan ("Mudah", "Sedang", atau "Sulit") di setiap soal.`;
 
     const { response, modelUsed } = await callGeminiWithResilience(ai, {
       contents: promptText,
       systemInstruction:
-        'Anda adalah tim penyusun soal asesmen AKMI/Madrasah profesional di Indonesia yang ahli menyusun soal kontekstual, HOTS, akurat secara konsep, dan rapi dalam format HTML CBT.',
+        'Anda adalah tim penyusun soal asesmen multibahasa & AKMI/Madrasah profesional yang ahli menyusun soal kontekstual, HOTS, akurat secara konsep dalam bahasa apa pun yang diminta, dan rapi dalam format HTML CBT.',
       jsonSchema: QUESTION_ARRAY_SCHEMA,
     });
 
@@ -1010,11 +1015,11 @@ app.post('/api/gemini/enhance-questions', async (req, res) => {
 
     const actionPromptMap = {
       solve_keys:
-        'Periksa ulang kebenaran ilmiah setiap soal, perbaiki atau lengkapi kunciJawaban jika salah/kurang tepat, tentukan kesulitan (Mudah/Sedang/Sulit), dan tambahkan pembahasan singkat yang jelas. JANGAN mengubah makna atau gambar (<img src="__CBT_IMG_...">) pada soal.',
+        'Periksa ulang kebenaran ilmiah setiap soal, perbaiki atau lengkapi kunciJawaban jika salah/kurang tepat, tentukan kesulitan (Mudah/Sedang/Sulit), dan tambahkan pembahasan singkat dalam bahasa asli masing-masing soal. JANGAN menerjemahkan soal atau mengubah gambar (<img src="__CBT_IMG_...">) serta dir="rtl".',
       upgrade_hots:
-        'Tingkatkan kualitas soal-soal berikut menjadi soal berbasis penalaran / HOTS (Higher Order Thinking Skills) dengan stimulus kontekstual atau studi kasus madrasah yang menarik (boleh menambah tabel HTML jika memperkuat analisis), sambil tetap menjaga topik inti, gambar (<img src="__CBT_IMG_...">), tipe soal, kunciJawaban yang valid, dan pembahasan.',
+        'Tingkatkan kualitas soal-soal berikut menjadi soal berbasis penalaran / HOTS (Higher Order Thinking Skills) dengan stimulus kontekstual atau studi kasus yang menarik DALAM BAHASA ASLI MASING-MASING SOAL (boleh menambah tabel HTML jika memperkuat analisis), sambil tetap menjaga topik inti, aksara/bahasa asli, gambar (<img src="__CBT_IMG_...">), tipe soal, kunciJawaban yang valid, dan pembahasan dalam bahasa soal.',
       fix_formatting:
-        'Rapikan ejaan EYD bahasa Indonesia, tanda baca, format HTML (<sub>/<sup>/<table>), bersihkan opsi dari prefix ganda, dan pastikan kunciJawaban konsisten dengan tipe soal tanpa menghilangkan gambar (<img src="__CBT_IMG_...">).',
+        'Rapikan ejaan, tata bahasa, harakat/diakritik, dan tanda baca SESUAI BAHASA ASLI masing-masing soal (DILARANG menerjemahkan soal Inggris/Arab/daerah/CJK ke bahasa Indonesia!), rapikan format HTML (<sub>/<sup>/<table>/dir="rtl"), bersihkan opsi dari prefix ganda, dan pastikan kunciJawaban konsisten dengan tipe soal tanpa menghilangkan gambar (<img src="__CBT_IMG_...">).',
     };
 
     const chunkSize = 6;
@@ -1055,7 +1060,7 @@ ${JSON.stringify(sanitizedForAi)}`;
         const { response, modelUsed } = await callGeminiWithResilience(ai, {
           contents: promptText,
           systemInstruction:
-            'Anda adalah editor ahli bank soal CBT madrasah. Kembalikan seluruh soal dengan urutan yang sama dalam format JSON terstruktur, menjaga semua tag <img src="__CBT_IMG_..."> secara utuh.',
+            'Anda adalah editor ahli bank soal CBT multibahasa. Pertahankan bahasa dan aksara asli setiap soal (jangan diterjemahkan), kembalikan seluruh soal dengan urutan yang sama dalam format JSON terstruktur, menjaga semua tag <img src="__CBT_IMG_..."> dan atribut dir="rtl" secara utuh.',
           jsonSchema: QUESTION_ARRAY_SCHEMA,
         });
 
@@ -1264,7 +1269,7 @@ app.post('/api/gemini/analyze-questions', async (req, res) => {
     for (let bIdx = 0; bIdx < batches.length; bIdx++) {
       if (bIdx > 0) await sleep(150);
       const batch = batches[bIdx];
-      const promptText = `Analisis kualitas pedagogis & validitas kunci jawaban untuk butir soal Mata Pelajaran ${mataPelajaran} (MTs/SMP) berikut.
+      const promptText = `Analisis kualitas pedagogis & validitas kunci jawaban untuk butir soal Mata Pelajaran ${mataPelajaran} (dalam bahasa & aksara apa pun) berikut.
 Jika tersedia "statistikSiswa" (persentase benar, tingkat kesukaran P, daya pembeda D), pertimbangkan temuan empiris tersebut saat menilai apakah kunci jawaban tepat atau pengecoh kurang berfungsi.
 
 Daftar Soal:
@@ -1274,7 +1279,7 @@ ${JSON.stringify(batch)}`;
         const { response, modelUsed } = await callGeminiWithResilience(ai, {
           contents: promptText,
           systemInstruction:
-            'Anda adalah pakar evaluasi pendidikan & penelaah butir soal madrasah (AKMI/HOTS). Berikan analisis ringkas, akurat secara keilmuan, jujur terhadap kunci jawaban, dan kembalikan JSON array sesuai schema.',
+            'Anda adalah pakar evaluasi pendidikan & penelaah butir soal multibahasa (Indonesia, Inggris, Arab, daerah, CJK, Eropa). Berikan analisis ringkas, akurat secara keilmuan, jujur terhadap kunci jawaban, dan kembalikan JSON array sesuai schema.',
           jsonSchema: QUESTION_ANALYSIS_SCHEMA,
         });
         lastModelUsed = modelUsed;

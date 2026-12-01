@@ -256,3 +256,54 @@ test('universal format helpers sanitize HTML, decode RTF, detect empty editor HT
   assert.ok(tableHtml.includes('<table><tbody>'));
   assert.ok(tableHtml.includes('<td>1 + 1 = ?</td>'));
 });
+
+test('stripHtmlBoilerplateForAi and normalizeAiQuestions preserve Arabic RTL, harakat, Japanese/European scripts, and non-Latin keys', () => {
+  const rtlHtml = '<p dir="rtl" class="MsoNormal" style="text-align:right"><span>مَا اسْمُكَ؟</span></p>';
+  const stripped = stripHtmlBoilerplateForAi(rtlHtml);
+  assert.ok(stripped.includes('dir="rtl"'));
+  assert.ok(!stripped.includes('MsoNormal'));
+  assert.ok(!stripped.includes('style='));
+
+  const normalized = normalizeAiQuestions([
+    {
+      tipe: 'اختيار من متعدد',
+      pertanyaanHtml: 'مَا مَعْنَى كَلِمَةِ «الكِتَابُ»؟',
+      opsi: ['أ. القلم', 'ب. الكتاب', 'ج. المكتب', 'د. الباب'],
+      kunciJawaban: ['ب'],
+      kesulitan: 'سهل',
+      pembahasan: 'المعنى الصحيح هو الكتاب.',
+    },
+    {
+      tipe: 'True/False',
+      pertanyaanHtml: '<p>Water boils at 100°C at sea level.</p>',
+      opsi: ['True', 'False'],
+      kunciJawaban: ['True'],
+      kesulitan: 'Easy',
+    },
+    {
+      tipe: 'Multiple Select',
+      pertanyaanHtml: '<p>Select the European capitals:</p>',
+      opsi: ['(A) Paris', '(B) Sydney', '(C) Berlin', '(D) Toronto'],
+      kunciJawaban: 'A and C',
+      kesulitan: 'Medium',
+    },
+  ]);
+
+  assert.equal(normalized.length, 3);
+  assert.equal(normalized[0].tipe, 'PG');
+  assert.ok(normalized[0].pertanyaanHtml.includes('dir="rtl"'));
+  assert.deepEqual(normalized[0].opsi, ['القلم', 'الكتاب', 'المكتب', 'الباب']);
+  assert.deepEqual(normalized[0].kunciJawaban, ['B']);
+  assert.equal(normalized[0].kesulitan, 'Mudah');
+
+  assert.equal(normalized[1].tipe, 'BENAR_SALAH');
+  assert.deepEqual(normalized[1].opsi, ['Benar', 'Salah']);
+  assert.deepEqual(normalized[1].kunciJawaban, ['Benar']);
+  assert.equal(normalized[1].kesulitan, 'Mudah');
+
+  assert.equal(normalized[2].tipe, 'PG_KOMPLEKS');
+  assert.deepEqual(normalized[2].opsi, ['Paris', 'Sydney', 'Berlin', 'Toronto']);
+  assert.deepEqual(normalized[2].kunciJawaban, ['A', 'C']);
+  assert.equal(normalized[2].kesulitan, 'Sedang');
+});
+

@@ -1570,6 +1570,18 @@ html[data-perf-tier='lite'] .glass-modal {
   margin: 0.5rem 0;
 }
 
+.rich-question-content [dir="rtl"],
+.rich-question-content[dir="rtl"] {
+  direction: rtl;
+  text-align: right;
+  unicode-bidi: isolate;
+}
+
+.rich-question-content [dir="rtl"] th,
+.rich-question-content [dir="rtl"] td {
+  text-align: right;
+}
+
 @media print {
   .no-print {
     display: none !important;

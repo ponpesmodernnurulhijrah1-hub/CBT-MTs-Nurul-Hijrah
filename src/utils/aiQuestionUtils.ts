@@ -7,6 +7,14 @@ import {
   type RetryAiFetchOptions,
   type RetryAiFetchResult,
 } from './connectionUtils.ts';
+import {
+  classifyMultilingualBoolean,
+  extractMultilingualOptionLetters,
+  isMultilingualBooleanOptionPair,
+  isPredominantlyRtl,
+  normalizeMultilingualQuestionType,
+  stripMultilingualOptionPrefix,
+} from './multilingualQuestionHelpers.ts';
 
 export interface TokenizedImagesResult {
   cleanedHtml: string;
@@ -59,7 +67,8 @@ export function stripHtmlBoilerplateForAi(html: string): string {
   return html
     .replace(/<!--[\s\S]*?-->/g, '')
     .replace(/<\/?(?:o:p|w:[^>\s]*|m:[^>\s]*|v:[^>\s]*|st1:[^>\s]*|xml)[^>]*>/gi, '')
-    .replace(/\s+(?:style|class|lang|dir|align|valign|bgcolor|border|cellpadding|cellspacing|width|height)=(["'])[\s\S]*?\1/gi, '')
+    .replace(/\s+(?:style|class|lang|align|valign|bgcolor|border|cellpadding|cellspacing|width|height)=(["'])[\s\S]*?\1/gi, '')
+    .replace(/\s+dir=(["'])(?:ltr|auto)\1/gi, '')
     .replace(/<\/?span[^>]*>/gi, '')
     .replace(/<\/?font[^>]*>/gi, '')
     .replace(/[ \t]{2,}/g, ' ')
@@ -443,28 +452,24 @@ export function formatSpreadsheetRowsToHtml(rows: unknown[][], sheetName?: strin
   return `${titleHtml}<table><tbody>\n${trs}\n</tbody></table>`;
 }
 
-function normalizeQuestionType(rawType: unknown, opsiCount: number, rawKeys: string[]): QuestionType {
-  const upper = String(rawType || '')
-    .trim()
-    .toUpperCase()
-    .replace(/[\s-]+/g, '_');
-
-  if (upper.includes('KOMPLEKS') || upper === 'MULTIPLE_SELECT' || upper === 'CHECKBOX') {
-    return 'PG_KOMPLEKS';
+function normalizeQuestionType(
+  rawType: unknown,
+  opsi: string[],
+  rawKeys: string[]
+): QuestionType {
+  const mapped = normalizeMultilingualQuestionType(String(rawType || ''));
+  if (mapped) {
+    if (mapped === 'PG' && rawKeys.length > 1) return 'PG_KOMPLEKS';
+    return mapped;
   }
-  if (upper.includes('BENAR') || upper.includes('SALAH') || upper === 'TRUE_FALSE') {
+
+  if (opsi.length === 2 && isMultilingualBooleanOptionPair(opsi)) {
     return 'BENAR_SALAH';
   }
-  if (upper.includes('ESAI') || upper.includes('ESSAY') || upper.includes('URAIAN')) {
-    return 'ESAI';
-  }
-  if (upper === 'PG' || upper.includes('PILIHAN_GANDA') || upper === 'MULTIPLE_CHOICE') {
-    return rawKeys.length > 1 ? 'PG_KOMPLEKS' : 'PG';
-  }
 
-  if (opsiCount === 0) {
-    const joined = rawKeys.join(' ').trim().toLowerCase();
-    if (joined === 'benar' || joined === 'salah') return 'BENAR_SALAH';
+  if (opsi.length === 0) {
+    const joined = rawKeys.join(' ').trim();
+    if (classifyMultilingualBoolean(joined, false) !== null) return 'BENAR_SALAH';
     return 'ESAI';
   }
   if (rawKeys.length > 1) return 'PG_KOMPLEKS';
@@ -472,12 +477,11 @@ function normalizeQuestionType(rawType: unknown, opsiCount: number, rawKeys: str
 }
 
 function cleanOptionText(rawOpt: unknown): string {
-  return String(rawOpt || '')
+  const unwrapped = String(rawOpt || '')
     .trim()
     .replace(/^<(?:p|div|span)[^>]*>([\s\S]*?)<\/(?:p|div|span)>$/i, '$1')
-    .trim()
-    .replace(/^(?:\(?[A-E]\)|\[[A-E]\]|(?:[A-E]|[1-5])[\.\)\-:])\s+/i, '')
     .trim();
+  return stripMultilingualOptionPrefix(unwrapped);
 }
 
 function expandKeyTokens(rawInput: unknown): string[] {
@@ -485,21 +489,12 @@ function expandKeyTokens(rawInput: unknown): string[] {
     ? rawInput.map((k) => String(k || '').trim()).filter(Boolean)
     : typeof rawInput === 'string' && rawInput.trim()
       ? rawInput
-          .split(/(?:[,;/&|]|\bdan\b|\band\b)+/i)
+          .split(/(?:[,;/&|،、]|\s+(?:dan|and|or|et|y|o|und|ve|و|أو)\s+)+/iu)
           .map((s) => s.trim())
           .filter(Boolean)
       : [];
 
-  const expanded: string[] = [];
-  for (const token of rawList) {
-    const compactLetters = token.replace(/[\s\-()[\].:]/g, '').toUpperCase();
-    if (/^[A-E]{2,5}$/.test(compactLetters)) {
-      expanded.push(...compactLetters.split(''));
-    } else {
-      expanded.push(token);
-    }
-  }
-  return expanded;
+  return rawList;
 }
 
 function normalizeKeys(
@@ -511,37 +506,47 @@ function normalizeKeys(
   const opsiCount = opsi.length;
 
   if (tipe === 'BENAR_SALAH') {
-    const joined = expanded.join(' ').toLowerCase();
-    return [joined.includes('salah') || joined === 'false' || joined === 'b' ? 'Salah' : 'Benar'];
+    const joined = expanded.join(' ').trim();
+    const boolVal = classifyMultilingualBoolean(joined, true);
+    if (boolVal) return [boolVal];
+    const parsedLetters = extractMultilingualOptionLetters(joined, 2).letters;
+    if (parsedLetters.length === 1) {
+      return [parsedLetters[0] === 'B' ? 'Salah' : 'Benar'];
+    }
+    return ['Benar'];
   }
 
   if (tipe === 'ESAI') {
     return expanded;
   }
 
-  const maxIdx = Math.max(0, Math.min(4, (opsiCount > 0 ? opsiCount : 5) - 1));
+  const maxOpts = opsiCount > 0 ? Math.min(5, opsiCount) : 5;
+  const maxIdx = Math.max(0, maxOpts - 1);
   const validRange = 'ABCDE'.slice(0, maxIdx + 1);
 
-  const letters = expanded
-    .map((entry) => {
-      const m = entry.toUpperCase().match(/^\(?([A-E])(?:[\.\)\]:\s]|$)/);
-      if (m) return m[1];
-      const fallback = entry.toUpperCase().match(/\b([A-E])\b/);
-      if (fallback) return fallback[1];
-      // Match option text directly if AI returned full answer text instead of letter A-E
-      const cleanEntry = entry.toLowerCase().replace(/\s+/g, ' ').trim();
-      if (cleanEntry && opsi.length > 0) {
-        const matchedIdx = opsi.findIndex((o) => {
-          const cleanOpt = o.replace(/<[^>]+>/g, ' ').toLowerCase().replace(/\s+/g, ' ').trim();
-          return cleanOpt === cleanEntry || (cleanEntry.length >= 4 && cleanOpt.includes(cleanEntry));
-        });
-        if (matchedIdx >= 0 && matchedIdx < validRange.length) {
-          return validRange[matchedIdx];
-        }
+  const letters: string[] = [];
+  for (const entry of expanded) {
+    const { letters: extracted } = extractMultilingualOptionLetters(entry, maxOpts);
+    if (extracted.length > 0) {
+      for (const l of extracted) {
+        if (!letters.includes(l)) letters.push(l);
       }
-      return '';
-    })
-    .filter((l): l is string => l.length === 1 && validRange.includes(l));
+      continue;
+    }
+
+    // Match option text directly if AI returned full answer text instead of letter A-E
+    const cleanEntry = entry.toLowerCase().replace(/\s+/g, ' ').trim();
+    if (cleanEntry && opsi.length > 0) {
+      const matchedIdx = opsi.findIndex((o) => {
+        const cleanOpt = o.replace(/<[^>]+>/g, ' ').toLowerCase().replace(/\s+/g, ' ').trim();
+        return cleanOpt === cleanEntry || (cleanEntry.length >= 2 && cleanOpt.includes(cleanEntry));
+      });
+      if (matchedIdx >= 0 && matchedIdx < validRange.length) {
+        const letter = validRange[matchedIdx];
+        if (!letters.includes(letter)) letters.push(letter);
+      }
+    }
+  }
 
   const uniqueLetters = Array.from(new Set(letters));
   if (tipe === 'PG_KOMPLEKS') {
@@ -556,15 +561,54 @@ function normalizeKeys(
 
 function normalizeDifficulty(raw: unknown): 'Mudah' | 'Sedang' | 'Sulit' | undefined {
   const val = String(raw || '').trim().toLowerCase();
-  if (val.includes('mudah') || val === 'easy') return 'Mudah';
-  if (val.includes('sulit') || val.includes('hots') || val === 'hard') return 'Sulit';
-  if (val.includes('sedang') || val === 'medium') return 'Sedang';
+  if (
+    val.includes('mudah') ||
+    val === 'easy' ||
+    val.includes('سهل') ||
+    val === 'facile' ||
+    val === 'fácil' ||
+    val === 'leicht' ||
+    val === 'kolay' ||
+    val.includes('简单') ||
+    val.includes('易')
+  ) {
+    return 'Mudah';
+  }
+  if (
+    val.includes('sulit') ||
+    val.includes('hots') ||
+    val === 'hard' ||
+    val === 'difficult' ||
+    val.includes('صعب') ||
+    val === 'difficile' ||
+    val === 'difícil' ||
+    val === 'schwer' ||
+    val === 'zor' ||
+    val.includes('难') ||
+    val.includes('難')
+  ) {
+    return 'Sulit';
+  }
+  if (
+    val.includes('sedang') ||
+    val === 'medium' ||
+    val === 'moderate' ||
+    val.includes('متوسط') ||
+    val === 'moyen' ||
+    val === 'medio' ||
+    val === 'mittel' ||
+    val === 'orta' ||
+    val.includes('中等') ||
+    val.includes('普通')
+  ) {
+    return 'Sedang';
+  }
   return undefined;
 }
 
 /**
  * Normalizes AI-returned question objects into strict CBT `ParsedQuestionDraft` items,
- * restoring any tokenized data-URL images along the way.
+ * restoring any tokenized data-URL images along the way while preserving source language and RTL direction.
  */
 export function normalizeAiQuestions(
   rawItems: unknown[],
@@ -582,16 +626,22 @@ export function normalizeAiQuestions(
     if (!rawBody) continue;
 
     const restoredBody = restoreDataImages(rawBody, assets);
-    const pertanyaanHtml = /<[a-z][\s\S]*>/i.test(restoredBody)
-      ? restoredBody
-      : `<p>${restoredBody}</p>`;
+    let pertanyaanHtml: string;
+    if (/<[a-z][\s\S]*>/i.test(restoredBody)) {
+      pertanyaanHtml =
+        isPredominantlyRtl(restoredBody) && !/dir=["']rtl["']/i.test(restoredBody)
+          ? `<div dir="rtl">${restoredBody}</div>`
+          : restoredBody;
+    } else {
+      pertanyaanHtml = `<p${isPredominantlyRtl(restoredBody) ? ' dir="rtl"' : ''}>${restoredBody}</p>`;
+    }
 
     const rawOpsiList = Array.isArray(obj.opsi)
       ? obj.opsi.map((opt) => cleanOptionText(restoreDataImages(String(opt || ''), assets))).filter(Boolean)
       : [];
     const rawKeyStrings = expandKeyTokens(obj.kunciJawaban);
 
-    const tipe = normalizeQuestionType(obj.tipe, rawOpsiList.length, rawKeyStrings);
+    const tipe = normalizeQuestionType(obj.tipe, rawOpsiList, rawKeyStrings);
     const opsi =
       tipe === 'BENAR_SALAH'
         ? ['Benar', 'Salah']

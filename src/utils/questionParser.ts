@@ -1,6 +1,23 @@
 import type { QuestionType } from '../types/cbt';
 import { getOptionLetter } from './examLogic';
 import { detectCognitiveLevel } from './questionAnalysis';
+import {
+  MULTILINGUAL_EXPLANATION_LABEL_PATTERN,
+  MULTILINGUAL_KEY_LABEL_PATTERN,
+  MULTILINGUAL_OPTION_LETTER_CLASS,
+  MULTILINGUAL_QUESTION_PREFIX_WORDS,
+  MULTILINGUAL_TYPE_LABEL_PATTERN,
+  MULTILINGUAL_WEIGHT_LABEL_PATTERN,
+  classifyMultilingualBoolean,
+  detectMultilingualTabularHeaderColumns,
+  extractMultilingualOptionLetters,
+  isMultilingualBooleanOptionPair,
+  isPredominantlyRtl,
+  normalizeMultilingualQuestionType,
+  normalizeOptionMarkerToLatin,
+  normalizeUnicodeDigits,
+  stripMultilingualOptionPrefix,
+} from './multilingualQuestionHelpers.ts';
 
 export interface ParsedQuestionDraft {
   tipe: QuestionType;
@@ -121,90 +138,30 @@ interface QuestionBankColumnMap {
 }
 
 function detectQuestionBankHeaderMap(rows: string[][]): QuestionBankColumnMap | null {
-  const maxHeaderSearch = Math.min(rows.length, 4);
-  for (let r = 0; r < maxHeaderSearch; r++) {
-    const cells = rows[r].map((c) =>
-      String(c || '')
-        .toLowerCase()
-        .replace(/[_-]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-    );
-    if (cells.length < 2) continue;
-
-    let pertanyaanCol = -1;
-    let tipeCol = -1;
-    let kunciCol = -1;
-    let bobotCol = -1;
-    let pembahasanCol = -1;
-    const opsiCols = [-1, -1, -1, -1, -1];
-
-    cells.forEach((cell, idx) => {
-      if (!cell) return;
-      if (
-        pertanyaanCol === -1 &&
-        /^(?:pertanyaan|soal|butir\s+soal|teks\s+soal|question|isi\s+soal)$/i.test(cell)
-      ) {
-        pertanyaanCol = idx;
-      } else if (tipeCol === -1 && /^(?:tipe|tipe\s+soal|jenis|jenis\s+soal|type)$/i.test(cell)) {
-        tipeCol = idx;
-      } else if (
-        kunciCol === -1 &&
-        /^(?:kunci|kunci\s+jawaban|jawaban|jawaban\s+benar|answer(?:\s+key)?|key)$/i.test(cell)
-      ) {
-        kunciCol = idx;
-      } else if (bobotCol === -1 && /^(?:bobot|bobot\s+nilai|skor|poin|score|weight)$/i.test(cell)) {
-        bobotCol = idx;
-      } else if (
-        pembahasanCol === -1 &&
-        /^(?:pembahasan|penjelasan|keterangan|explanation)$/i.test(cell)
-      ) {
-        pembahasanCol = idx;
-      } else {
-        const optMatch = cell.match(/^(?:opsi|pilihan|jawaban|option)?\s*([a-e])$/i);
-        if (optMatch) {
-          const optIdx = optMatch[1].toUpperCase().charCodeAt(0) - 65;
-          if (optIdx >= 0 && optIdx < 5 && opsiCols[optIdx] === -1) {
-            opsiCols[optIdx] = idx;
-          }
-        }
-      }
-    });
-
-    const hasAnyOpsi = opsiCols.some((c) => c !== -1);
-    if (pertanyaanCol !== -1 && (hasAnyOpsi || kunciCol !== -1)) {
-      return {
-        headerRowIdx: r,
-        pertanyaanCol,
-        tipeCol,
-        opsiCols,
-        kunciCol,
-        bobotCol,
-        pembahasanCol,
-      };
-    }
+  const detected = detectMultilingualTabularHeaderColumns(rows);
+  if (!detected) return null;
+  const hasAnyOpsi = detected.opsiCols.some((c) => c !== -1);
+  if (detected.pertanyaanCol !== -1 && (hasAnyOpsi || detected.kunciCol !== -1)) {
+    return {
+      headerRowIdx: detected.headerRowIdx,
+      pertanyaanCol: detected.pertanyaanCol,
+      tipeCol: detected.tipeCol,
+      opsiCols: detected.opsiCols,
+      kunciCol: detected.kunciCol,
+      bobotCol: detected.bobotCol,
+      pembahasanCol: detected.pembahasanCol,
+    };
   }
   return null;
 }
 
 function normalizeTabularQuestionType(rawType: string): QuestionType | null {
-  const upper = String(rawType || '')
-    .trim()
-    .toUpperCase()
-    .replace(/[\s-]+/g, '_');
-  if (!upper) return null;
-  if (upper.includes('KOMPLEKS') || upper === 'PGK') return 'PG_KOMPLEKS';
-  if (upper.includes('BENAR') || upper.includes('SALAH') || upper === 'BS' || upper === 'TRUE_FALSE') {
-    return 'BENAR_SALAH';
-  }
-  if (upper.includes('ESAI') || upper.includes('ESSAY') || upper.includes('URAIAN')) return 'ESAI';
-  if (upper === 'PG' || upper.includes('PILIHAN_GANDA')) return 'PG';
-  return null;
+  return normalizeMultilingualQuestionType(rawType);
 }
 
 /**
- * Converts structured CSV/Excel question-bank rows (with Pertanyaan, Opsi A..E, Kunci Jawaban,
- * Tipe, Bobot, Pembahasan headers) directly into validated `ParsedQuestionDraft[]`.
+ * Converts structured CSV/Excel question-bank rows (in any language) directly into
+ * validated `ParsedQuestionDraft[]`.
  */
 export function parseRowsToQuestionDrafts(rows: string[][]): ParsedQuestionDraft[] {
   if (!Array.isArray(rows) || rows.length < 2) return [];
@@ -223,20 +180,23 @@ export function parseRowsToQuestionDrafts(rows: string[][]): ParsedQuestionDraft
     const rawType = colMap.tipeCol !== -1 ? String(row[colMap.tipeCol] || '') : '';
     const explicitType = normalizeTabularQuestionType(rawType);
     const rawKey = colMap.kunciCol !== -1 ? String(row[colMap.kunciCol] || '').trim() : '';
-    const rawBobot = colMap.bobotCol !== -1 ? Number(String(row[colMap.bobotCol] || '').trim()) : NaN;
+    const rawBobotStr = colMap.bobotCol !== -1 ? normalizeUnicodeDigits(String(row[colMap.bobotCol] || '')).trim() : '';
+    const rawBobot = rawBobotStr ? Number(rawBobotStr.replace(',', '.')) : NaN;
     const pembahasan =
       colMap.pembahasanCol !== -1 ? String(row[colMap.pembahasanCol] || '').trim() || undefined : undefined;
 
     const rawOpsi = colMap.opsiCols
       .map((colIdx) => (colIdx !== -1 ? String(row[colIdx] || '').trim() : ''))
-      .map((opt) => opt.replace(/^\(?[A-Ea-e][\.\)\]]\s+/, '').trim())
+      .map((opt) => stripMultilingualOptionPrefix(opt))
       .filter(Boolean);
 
     const parsedKeyLetters = extractOptionLettersFromKey(rawKey, rawOpsi.length || 5);
     let tipe: QuestionType = explicitType || 'PG';
     if (!explicitType) {
-      if (rawOpsi.length === 0) {
-        tipe = /^(?:benar|salah|true|false)$/i.test(rawKey) ? 'BENAR_SALAH' : 'ESAI';
+      if (rawOpsi.length === 2 && isMultilingualBooleanOptionPair(rawOpsi)) {
+        tipe = 'BENAR_SALAH';
+      } else if (rawOpsi.length === 0) {
+        tipe = classifyMultilingualBoolean(rawKey, false) !== null ? 'BENAR_SALAH' : 'ESAI';
       } else if (parsedKeyLetters.length > 1) {
         tipe = 'PG_KOMPLEKS';
       } else {
@@ -248,7 +208,16 @@ export function parseRowsToQuestionDrafts(rows: string[][]): ParsedQuestionDraft
     let kunciJawaban: string[] = [];
     if (tipe === 'BENAR_SALAH') {
       finalOpsi = ['Benar', 'Salah'];
-      kunciJawaban = /(?:salah|false|\bB\b)/i.test(rawKey) && !/benar|true/i.test(rawKey) ? ['Salah'] : ['Benar'];
+      const directBool = classifyMultilingualBoolean(rawKey, true);
+      if (directBool) {
+        kunciJawaban = [directBool];
+      } else if (parsedKeyLetters.length === 1 && rawOpsi.length === 2) {
+        const idx = parsedKeyLetters[0].charCodeAt(0) - 65;
+        const optBool = classifyMultilingualBoolean(rawOpsi[idx] || '', true);
+        kunciJawaban = [optBool || (parsedKeyLetters[0] === 'B' ? 'Salah' : 'Benar')];
+      } else {
+        kunciJawaban = ['Benar'];
+      }
     } else if (tipe === 'ESAI') {
       finalOpsi = [];
       kunciJawaban = rawKey ? [rawKey] : [];
@@ -269,9 +238,11 @@ export function parseRowsToQuestionDrafts(rows: string[][]): ParsedQuestionDraft
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean)
-      .map((line) => `<p>${escapeHtml(line)}</p>`)
+      .map((line) => `<p${isPredominantlyRtl(line) ? ' dir="rtl"' : ''}>${escapeHtml(line)}</p>`)
       .join('\n');
-    const pertanyaanHtml = pertanyaanLines || `<p>${escapeHtml(rawPertanyaan)}</p>`;
+    const pertanyaanHtml =
+      pertanyaanLines ||
+      `<p${isPredominantlyRtl(rawPertanyaan) ? ' dir="rtl"' : ''}>${escapeHtml(rawPertanyaan)}</p>`;
     const bobot =
       Number.isFinite(rawBobot) && rawBobot >= 1 && rawBobot <= 100
         ? Math.round(rawBobot)
@@ -353,7 +324,11 @@ export function parseRichHtmlQuestions(rawInput: string): ParsedQuestionDraft[] 
   if (!hasHtmlTags) {
     html = trimmed
       .split(/\r?\n/)
-      .map((line) => (line.trim() ? `<p>${escapeHtml(line)}</p>` : ''))
+      .map((line) => {
+        const cleanLine = line.trim();
+        if (!cleanLine) return '';
+        return `<p${isPredominantlyRtl(cleanLine) ? ' dir="rtl"' : ''}>${escapeHtml(cleanLine)}</p>`;
+      })
       .filter(Boolean)
       .join('\n');
   }
@@ -361,17 +336,21 @@ export function parseRichHtmlQuestions(rawInput: string): ParsedQuestionDraft[] 
   // 1. Expand Word/Mammoth <ol>/<li> and nested <ol type="a"> option lists
   html = convertOrderedListsToNumberedBlocks(html);
 
-  // 2. Extract and strip consolidated "Kunci Jawaban" section at the bottom of the document
+  // 2. Extract and strip consolidated answer key sections at the bottom of the document (any language)
   const { cleanedHtml, answerMap } = extractConsolidatedAnswerKeys(html);
 
-  // 3. Extract shared reading passages ("untuk soal nomor X sampai Y")
+  // 3. Extract shared reading passages ("untuk soal nomor X sampai Y", "Read the text for questions 1-3", etc.)
   const { htmlWithoutStandaloneStimuli, stimulusMap } = buildStimulusMap(cleanedHtml);
 
   // 4. Split blocks by numbered question markers outside tables & merge inner numbered statements
   const rawSegments = splitOutsideTables(htmlWithoutStandaloneStimuli);
   const mergedSegments = mergeInnerStatementSegments(rawSegments);
 
-  const qNumRegex = /^\s*(?:<(?:p|div|strong|b)[^>]*>\s*)*(?:\(?(\d{1,3})[\.\)]|Soal\s+(?:No\.?\s*)?(\d{1,3}))/i;
+  const qNumRegex = new RegExp(
+    `^\\s*(?:<(?:p|div|strong|b|h[1-6])[^>]*>\\s*)*(?:\\(?([0-9٠-٩۰-۹０-９]{1,3})[\\.\\)\\u3001\\uFF0E]|(?:${MULTILINGUAL_QUESTION_PREFIX_WORDS})\\s*([0-9٠-٩۰-۹０-９]{1,3})|第([0-9٠-٩۰-۹０-９]{1,3})题|問([0-9٠-٩۰-۹０-９]{1,3}))`,
+    'iu'
+  );
+  const keyPresenceRegex = new RegExp(`${MULTILINGUAL_KEY_LABEL_PATTERN}\\s*[:=：]`, 'iu');
   const hasAnyLaterNumberedSegment = mergedSegments.slice(1).some((s) => qNumRegex.test(s));
 
   const drafts: ParsedQuestionDraft[] = [];
@@ -384,13 +363,17 @@ export function parseRichHtmlQuestions(rawInput: string): ParsedQuestionDraft[] 
     if (i === 0 && !qNumMatch && hasAnyLaterNumberedSegment) {
       const segPlain = stripTagsToText(seg);
       const hasOptions = segmentContainsOptions(seg, segPlain);
-      const hasKeyLine = /(?:Kunci(?:\s+Jawaban)?|Jawaban)\s*[:=]/i.test(segPlain);
+      const hasKeyLine = keyPresenceRegex.test(segPlain);
       if (!hasOptions && !hasKeyLine) {
         continue;
       }
     }
 
-    const qNum = qNumMatch ? Number(qNumMatch[1] || qNumMatch[2]) : drafts.length + 1;
+    const rawMatchedNum = qNumMatch
+      ? qNumMatch[1] || qNumMatch[2] || qNumMatch[3] || qNumMatch[4] || ''
+      : '';
+    const parsedNum = rawMatchedNum ? Number(normalizeUnicodeDigits(rawMatchedNum)) : NaN;
+    const qNum = Number.isFinite(parsedNum) && parsedNum > 0 ? parsedNum : drafts.length + 1;
 
     const consolidated = answerMap.get(qNum);
     const sharedStimulus = stimulusMap.get(qNum);
@@ -414,7 +397,8 @@ function escapeHtml(text: string): string {
 function stripTagsToText(html: string): string {
   return html
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+    .replace(/<(?:p|div|li|tr|h[1-6]|blockquote)\b[^>]*>/gi, '\n')
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote)>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')
@@ -456,7 +440,9 @@ function convertOrderedListsToNumberedBlocks(html: string): string {
 
     const attrs = match[1] || '';
     const innerHtml = html.slice(startIdx + match[0].length, endIdx - '</ol>'.length);
-    const isLettered = /type\s*=\s*["']?[aA]["']?/i.test(attrs) || /lower-alpha|upper-alpha/i.test(attrs);
+    const isLettered =
+      /type\s*=\s*["']?[aA]["']?/i.test(attrs) ||
+      /lower-alpha|upper-alpha|arabic-indic|abjadi/i.test(attrs) && /alpha/i.test(attrs);
     const items = extractDirectListItems(innerHtml);
 
     if (items.length === 0) {
@@ -475,7 +461,7 @@ function convertOrderedListsToNumberedBlocks(html: string): string {
 
       for (const itemHtml of items) {
         const expandedItem = expandNestedOptionListsInsideItem(itemHtml);
-        const alreadyNumbered = /^\s*(?:<[^>]+>\s*)*\d{1,3}[\.\)]\s+/.test(expandedItem);
+        const alreadyNumbered = /^\s*(?:<[^>]+>\s*)*[0-9٠-٩۰-۹０-９]{1,3}[\.\)\u3001\uFF0E]\s+/.test(expandedItem);
         renderedItems.push(alreadyNumbered ? expandedItem : prependLabelToBlock(`${qNum}. `, expandedItem));
         qNum++;
       }
@@ -579,7 +565,8 @@ function extractConsolidatedAnswerKeys(html: string): {
   answerMap: Map<number, ConsolidatedAnswerInfo>;
 } {
   const answerMap = new Map<number, ConsolidatedAnswerInfo>();
-  const headingRegex = /(?:<(?!\/)[^>]+>\s*)*(?:KUNCI\s+JAWABAN|PEMBAHASAN\s*(?:&amp;|&|DAN)\s*KUNCI|ANSWER\s+KEY)\b/gi;
+  const headingRegex =
+    /(?:<(?!\/)[^>]+>\s*)*(?:KUNCI\s+JAWABAN(?:\s+LENGKAP)?|PEMBAHASAN\s*(?:&amp;|&|DAN)\s*KUNCI|LEMBAR\s+KUNCI|DAFTAR\s+KUNCI|ANSWER\s+KEYS?|MARKING\s+SCHEME|CORRIG[ÉE]|CLAVE\s+DE\s+RESPUESTAS|L[ÖO]SUNGEN|CEVAP\s+ANAHTARI|مفتاح\s+الإجاب(?:ة|ات)|الإجابات\s+(?:الصحيحة|النموذجية)|الحلول|参考答案|解答|正答)/giu;
 
   let lastMatch: RegExpExecArray | null = null;
   let m: RegExpExecArray | null;
@@ -599,9 +586,10 @@ function extractConsolidatedAnswerKeys(html: string): {
   const trailingSlice = html.slice(blockStart);
   const trailingPlain = stripTagsToText(trailingSlice);
   const firstTrailingLine = trailingPlain.split(/\r?\n/)[0]?.trim() || '';
-  const headingHasInlinePayload = /^(?:KUNCI\s+JAWABAN|PEMBAHASAN\s*(?:&|DAN)\s*KUNCI|ANSWER\s+KEY)\s*[:=]\s*\S+/i.test(
-    firstTrailingLine
-  );
+  const headingHasInlinePayload = new RegExp(
+    `^${MULTILINGUAL_KEY_LABEL_PATTERN}\\s*[:=：]\\s*\\S+`,
+    'iu'
+  ).test(firstTrailingLine);
 
   const keyEntries = parseConsolidatedKeyText(trailingPlain);
   if (keyEntries.size < 2) {
@@ -609,9 +597,12 @@ function extractConsolidatedAnswerKeys(html: string): {
   }
 
   if (headingHasInlinePayload) {
-    const shortObjectiveKeysCount = Array.from(keyEntries.values()).filter((v) =>
-      /^(?:[A-E](?:\s*[,/&]\s*[A-E])*|Benar|Salah|True|False)$/i.test(v.rawKey.trim())
-    ).length;
+    const shortObjectiveKeysCount = Array.from(keyEntries.values()).filter((v) => {
+      const k = v.rawKey.trim();
+      if (classifyMultilingualBoolean(k, false) !== null) return true;
+      const { letters, invalidTokens } = extractMultilingualOptionLetters(k, 5);
+      return letters.length > 0 && invalidTokens.length === 0;
+    }).length;
     if (shortObjectiveKeysCount < 2) {
       return { cleanedHtml: html, answerMap };
     }
@@ -644,14 +635,17 @@ function findBlockBoundaryStart(html: string, idx: number): number {
 
 function parseConsolidatedKeyText(plainText: string): Map<number, ConsolidatedAnswerInfo> {
   const map = new Map<number, ConsolidatedAnswerInfo>();
-  // Support entries like "1. B", "1) A, C", "1. B (penjelasan...)", "2. Benar", "No 3: D"
-  const normalized = plainText
+  const normalizedDigits = normalizeUnicodeDigits(plainText);
+  // Support entries like "1. B", "1) A, C", "1. B (penjelasan...)", "2. Benar", "No 3: D", "١. ب"
+  const normalized = normalizedDigits
     .replace(/\r?\n/g, ' | ')
-    .replace(/\s+(?=(?:No\.?\s*)?\d{1,3}[\.\)\-:])/gi, ' | ');
+    .replace(new RegExp(`\\s+(?=(?:(?:${MULTILINGUAL_QUESTION_PREFIX_WORDS})\\s*)?\\d{1,3}[.):：-])`, 'giu'), ' | ');
   const parts = normalized.split('|').map((s) => s.trim()).filter(Boolean);
 
   for (const part of parts) {
-    const m = part.match(/^(?:No\.?\s*)?(\d{1,3})\s*[\.\)\-:]\s*(.+)$/i);
+    const m = part.match(
+      new RegExp(`^(?:(?:${MULTILINGUAL_QUESTION_PREFIX_WORDS})\\s*)?(\\d{1,3})\\s*[.):：-]\\s*(.+)$`, 'iu')
+    );
     if (!m) continue;
     const num = Number(m[1]);
     let rest = m[2].trim();
@@ -662,7 +656,12 @@ function parseConsolidatedKeyText(plainText: string): Map<number, ConsolidatedAn
       rest = parenMatch[1].trim();
       pembahasan = parenMatch[2].trim();
     } else {
-      const dashMatch = rest.match(/^([A-E](?:\s*[,/&]\s*[A-E])*|Benar|Salah)\s*[-–:]\s+(.{5,})$/i);
+      const dashMatch = rest.match(
+        new RegExp(
+          `^(${MULTILINGUAL_OPTION_LETTER_CLASS}(?:\\s*[,/&،、]\\s*${MULTILINGUAL_OPTION_LETTER_CLASS})*|Benar|Salah|True|False|Vrai|Faux|Verdadero|Falso|Richtig|Falsch|صحيح|صح|صواب|خطأ)\\s*[-–:]\\s+(.{5,})$`,
+          'iu'
+        )
+      );
       if (dashMatch) {
         rest = dashMatch[1].trim();
         pembahasan = dashMatch[2].trim();
@@ -678,8 +677,8 @@ function parseConsolidatedKeyText(plainText: string): Map<number, ConsolidatedAn
 }
 
 /**
- * Extracts shared reading stimulus blocks ("Bacaan untuk soal nomor 1 sampai 3") and maps them
- * to every referenced question number.
+ * Extracts shared reading stimulus blocks in any language (Indonesian, English, Arabic, etc.)
+ * and maps them to every referenced question number.
  */
 function buildStimulusMap(html: string): {
   htmlWithoutStandaloneStimuli: string;
@@ -687,24 +686,28 @@ function buildStimulusMap(html: string): {
 } {
   const stimulusMap = new Map<number, string>();
   const rangeRegex =
-    /(<(?:p|div|blockquote|h[1-6])[^>]*>[^]*?(?:bacaan|wacana|teks|stimul(?:us|i)|perhatikan\s+(?:teks|tabel|paragraf))[^]*?untuk\s+soal\s+(?:nomor|no\.?)\s*(\d{1,3})\s*(?:s\.?d\.?|sampai(?:\s+dengan)?|hingga|-|–)\s*(\d{1,3})[^]*?<\/(?:p|div|blockquote|h[1-6])>)/gi;
+    /(<(?:p|div|blockquote|h[1-6])[^>]*>[^]*?(?:(?:(?:bacaan|wacana|teks|stimul(?:us|i)|perhatikan\s+(?:teks|tabel|paragraf))[^]*?untuk\s+soal\s+(?:nomor|no\.?)\s*([0-9٠-٩]{1,3})\s*(?:s\.?d\.?|sampai(?:\s+dengan)?|hingga|-|–)\s*([0-9٠-٩]{1,3}))|(?:(?:read\s+the\s+(?:passage|text|dialogue|story|table|article)|passage|text)\s+[^]*?(?:for|to\s+answer)\s+questions?\s*(?:no\.?|numbers?)?\s*([0-9٠-٩]{1,3})\s*(?:to|through|until|-|–)\s*([0-9٠-٩]{1,3}))|(?:questions?\s*([0-9٠-٩]{1,3})\s*(?:to|through|-|–)\s*([0-9٠-٩]{1,3})\s+refer\s+to)|(?:(?:اقرأ\s+(?:النص|الفقرة|القطعة|الحوار)|النص\s+التالي)[^]*?(?:للأسئلة|للسؤالين)\s*(?:من\s*(?:رقم\s*)?)?([0-9٠-٩]{1,3})\s*(?:إلى|حتى|-|–)\s*([0-9٠-٩]{1,3})))[^]*?<\/(?:p|div|blockquote|h[1-6])>)/giu;
 
-  const firstQuestionIdx = html.search(/(?:^|<p[^>]*>|<div[^>]*>|\n)\s*\(?\d{1,3}[\.\)]\s+/i);
+  const qMarkerWithNumPattern = `(?:(?:${MULTILINGUAL_QUESTION_PREFIX_WORDS})\\s*[0-9٠-٩۰-۹０-９]{1,3}[.):：]?|\\(?[0-9٠-٩۰-۹０-９]{1,3}[.)\\u3001\\uFF0E]|第[0-9٠-٩۰-۹０-９]{1,3}题|問[0-9٠-٩۰-۹０-９]{1,3})`;
+  const firstQPattern = new RegExp(`(?:^|<p[^>]*>|<div[^>]*>|\\n)\\s*${qMarkerWithNumPattern}\\s+`, 'iu');
+  const firstQuestionIdx = html.search(firstQPattern);
   let working = html;
   let match: RegExpExecArray | null;
 
-  // Match stimulus headings followed by non-question paragraphs/tables until the next question number
   const matches: Array<{ start: number; end: number; from: number; to: number; content: string }> = [];
   while ((match = rangeRegex.exec(html)) !== null) {
     const start = match.index;
-    const from = Number(match[2]);
-    const to = Number(match[3]);
+    const rawFrom = match[2] || match[4] || match[6] || match[8] || '';
+    const rawTo = match[3] || match[5] || match[7] || match[9] || '';
+    const from = Number(normalizeUnicodeDigits(rawFrom));
+    const to = Number(normalizeUnicodeDigits(rawTo));
     if (!Number.isFinite(from) || !Number.isFinite(to) || to < from || to - from > 25) continue;
 
-    // Grab everything from this header up to the next numbered question start
     const afterHeaderStart = match.index + match[0].length;
     const afterHeader = html.slice(afterHeaderStart);
-    const nextQMatch = afterHeader.match(/(?:^|\n|<(?:p|div|strong|b)[^>]*>)\s*\(?\d{1,3}[\.\)]\s+/i);
+    const nextQMatch = afterHeader.match(
+      new RegExp(`(?:^|\\n|<(?:p|div|strong|b)[^>]*>)\\s*${qMarkerWithNumPattern}\\s+`, 'iu')
+    );
     const bodyEndOffset =
       nextQMatch && nextQMatch.index !== undefined
         ? afterHeaderStart + nextQMatch.index
@@ -739,15 +742,20 @@ function splitOutsideTables(html: string): string[] {
     return `__TABLE_PLACEHOLDER_${idx}__`;
   });
 
+  const qMarkerPattern = `(?:\\(?[0-9٠-٩۰-۹０-９]{1,3}[\\.\\)\\u3001\\uFF0E]|(?:${MULTILINGUAL_QUESTION_PREFIX_WORDS})\\s*[0-9٠-٩۰-۹０-９]{1,3}[\\.\\):：]?|第[0-9٠-٩۰-۹０-９]{1,3}题|問[0-9٠-٩۰-۹０-９]{1,3})`;
+  const splitRegex = new RegExp(
+    `(<p[^>]*>|<div[^>]*>|<br\\s*\\/?>|\\n)\\s*(${qMarkerPattern}\\s+)`,
+    'giu'
+  );
+  const startSplitRegex = new RegExp(`^(\\s*${qMarkerPattern}\\s+)`, 'iu');
+
   const normalized = withPlaceholders
-    .replace(
-      /(<p[^>]*>|<div[^>]*>|<br\s*\/?>|\n)\s*((?:\(?\d{1,3}[\.\)]|Soal\s+(?:No\.?\s*)?\d{1,3}[\.\):]?)\s+)/gi,
-      (_m, openTag: string, marker: string) =>
-        openTag.startsWith('<p') || openTag.startsWith('<div')
-          ? `\n<<<Q_SPLIT>>>${openTag}${marker}`
-          : `\n<<<Q_SPLIT>>>${marker}`
+    .replace(splitRegex, (_m, openTag: string, marker: string) =>
+      openTag.startsWith('<p') || openTag.startsWith('<div')
+        ? `\n<<<Q_SPLIT>>>${openTag}${marker}`
+        : `\n<<<Q_SPLIT>>>${marker}`
     )
-    .replace(/^(\s*(?:\(?\d{1,3}[\.\)]|Soal\s+(?:No\.?\s*)?\d{1,3}[\.\):]?)\s+)/i, '<<<Q_SPLIT>>>$1');
+    .replace(startSplitRegex, '<<<Q_SPLIT>>>$1');
 
   const rawChunks = normalized
     .split('<<<Q_SPLIT>>>')
@@ -770,18 +778,25 @@ function mergeInnerStatementSegments(segments: string[]): string[] {
 
   const result: string[] = [];
   let expectedSubNum: number | null = null;
+  const subNumRegex = /^\s*(?:<(?:p|div)[^>]*>\s*)*\(?([0-9٠-٩۰-۹０-９]{1,3})[\.\)\u3001\uFF0E]/u;
 
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
-    const numMatch = seg.match(/^\s*(?:<(?:p|div)[^>]*>\s*)*\(?(\d{1,3})[\.\)]/);
-    const segNum = numMatch ? Number(numMatch[1]) : null;
+    const numMatch = seg.match(subNumRegex);
+    const segNum = numMatch ? Number(normalizeUnicodeDigits(numMatch[1])) : null;
     const plain = stripTagsToText(seg);
     const hasOptions = segmentContainsOptions(seg, plain);
     const introForSublist =
-      /\b(?:pernyataan|ciri-ciri|langkah-langkah|faktor|komponen|peristiwa|urutan|hal-hal)\b[\s\S]{0,60}:\s*$/i.test(
+      /\b(?:pernyataan|ciri-ciri|langkah-langkah|faktor|komponen|peristiwa|urutan|hal-hal|statements?|steps?|factors?|characteristics?)\b[\s\S]{0,60}[:：]\s*$/iu.test(
         plain
       ) ||
       /(?:perhatikan|amati|simak)\s+(?:pernyataan|langkah|data|daftar)[\s\S]{0,80}(?:berikut|di\s+bawah)\s*[:!]?\s*$/i.test(
+        plain
+      ) ||
+      /(?:consider|read|observe)\s+the\s+(?:following\s+)?(?:statements?|items?|steps?)[\s\S]{0,60}[:!]?\s*$/i.test(
+        plain
+      ) ||
+      /(?:لاحظ|اقرأ|تأمل)\s+(?:العبارات|الجمل|النقاط)\s+(?:الآتية|التالية)[\s\S]{0,40}[:：!]?\s*$/u.test(
         plain
       );
 
@@ -799,8 +814,8 @@ function mergeInnerStatementSegments(segments: string[]): string[] {
     result.push(seg);
 
     if (!hasOptions && introForSublist && i + 1 < segments.length) {
-      const nextNumMatch = segments[i + 1].match(/^\s*(?:<(?:p|div)[^>]*>\s*)*\(?(\d{1,3})[\.\)]/);
-      if (nextNumMatch && Number(nextNumMatch[1]) === 1) {
+      const nextNumMatch = segments[i + 1].match(subNumRegex);
+      if (nextNumMatch && Number(normalizeUnicodeDigits(nextNumMatch[1])) === 1) {
         expectedSubNum = 1;
       }
     }
@@ -809,15 +824,43 @@ function mergeInnerStatementSegments(segments: string[]): string[] {
   return result;
 }
 
+const OPTION_MARKER_SEPARATOR = '(?:\\s*[.)\\]:-]\\s+|\\s*[\\u3001\\uFF0E\\uFF09]\\s*)';
+
+const LINE_OPTION_PREFIX_REGEX = new RegExp(
+  `^\\(?(${MULTILINGUAL_OPTION_LETTER_CLASS})${OPTION_MARKER_SEPARATOR}(.+)$`,
+  'u'
+);
+
+const LINE_OPTION_STRIP_BLOCK_REGEX = new RegExp(
+  `<(p|div|li)[^>]*>\\s*\\(?${MULTILINGUAL_OPTION_LETTER_CLASS}${OPTION_MARKER_SEPARATOR}(?:(?!<\\/?\\1\\b)[\\s\\S])*?<\\/\\1>`,
+  'giu'
+);
+
+const LINE_OPTION_STRIP_TEXT_REGEX = new RegExp(
+  `(?:^|\\n|<br\\s*\\/?>)\\s*\\(?${MULTILINGUAL_OPTION_LETTER_CLASS}${OPTION_MARKER_SEPARATOR}[^\\n<]+`,
+  'giu'
+);
+
 function segmentContainsOptions(segmentHtml: string, plain: string): boolean {
-  if (/^[A-E][\.\)\]:]\s+/im.test(plain)) return true;
-  if (/<td[^>]*>\s*[A-E][\.\)\s]/i.test(segmentHtml)) return true;
+  const multilineOptRegex = new RegExp(
+    `^\\(?${MULTILINGUAL_OPTION_LETTER_CLASS}${OPTION_MARKER_SEPARATOR}`,
+    'imu'
+  );
+  if (multilineOptRegex.test(plain)) return true;
+  if (
+    new RegExp(`<td[^>]*>\\s*\\(?${MULTILINGUAL_OPTION_LETTER_CLASS}[.):\\u3001\\uFF0E\\s-]`, 'iu').test(
+      segmentHtml
+    )
+  ) {
+    return true;
+  }
   if (extractInlineOptionsFromLine(plain).length >= 2) return true;
   return false;
 }
 
 /**
- * Extracts options placed inside 2-column or grid layout `<table>`s (without harming real data tables).
+ * Extracts options placed inside 2-column or grid layout `<table>`s (without harming real data tables)
+ * across Latin, Arabic (`أ/ب/ج/د/هـ`), Fullwidth, CJK, etc.
  */
 function extractOptionsFromLayoutTables(segmentHtml: string): {
   htmlWithoutOptionTables: string;
@@ -825,6 +868,14 @@ function extractOptionsFromLayoutTables(segmentHtml: string): {
 } {
   const tableOptions: string[] = [];
   const tableRegex = /<table[\s\S]*?<\/table>/gi;
+  const cellOptRegex = new RegExp(
+    `^\\(?(${MULTILINGUAL_OPTION_LETTER_CLASS})${OPTION_MARKER_SEPARATOR}(.+)$`,
+    'iu'
+  );
+  const pairCellLetterRegex = new RegExp(
+    `^\\(?(${MULTILINGUAL_OPTION_LETTER_CLASS})[.)\\]:\\u3001\\uFF0E-]?$`,
+    'iu'
+  );
 
   const htmlWithoutOptionTables = segmentHtml.replace(tableRegex, (tableHtml) => {
     const cells = Array.from(tableHtml.matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)).map((m) =>
@@ -832,12 +883,13 @@ function extractOptionsFromLayoutTables(segmentHtml: string): {
     );
     if (cells.length < 2) return tableHtml;
 
-    // Pattern 1: cells start with "A. ...", "B. ...", etc.
+    // Pattern 1: cells start with "A. ...", "أ. ...", etc.
     const labeledCells: Array<{ letter: string; text: string }> = [];
     for (const cell of cells) {
-      const m = cell.match(/^\(?([A-E])[\.\)\]]\s+(.+)$/i);
+      const m = cell.match(cellOptRegex);
       if (m) {
-        labeledCells.push({ letter: m[1].toUpperCase(), text: m[2].trim() });
+        const latin = normalizeOptionMarkerToLatin(m[1], false);
+        if (latin) labeledCells.push({ letter: latin, text: m[2].trim() });
       }
     }
     if (labeledCells.length >= 2 && labeledCells.some((c) => c.letter === 'A') && labeledCells.some((c) => c.letter === 'B')) {
@@ -846,7 +898,7 @@ function extractOptionsFromLayoutTables(segmentHtml: string): {
       return '';
     }
 
-    // Pattern 2: row-based key/value option table `<tr><td>A</td><td>Teks</td></tr>`
+    // Pattern 2: row-based key/value option table `<tr><td>A</td><td>Text</td></tr>`
     const rows = Array.from(tableHtml.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi));
     const rowPairs: Array<{ letter: string; text: string }> = [];
     let isAllOptionRows = rows.length >= 2 && rows.length <= 5;
@@ -858,12 +910,13 @@ function extractOptionsFromLayoutTables(segmentHtml: string): {
         isAllOptionRows = false;
         break;
       }
-      const letterMatch = rowCells[0].match(/^\(?([A-E])[\.\)\]:]?$/i);
-      if (!letterMatch || !rowCells[1]) {
+      const letterMatch = rowCells[0].match(pairCellLetterRegex);
+      const latin = letterMatch ? normalizeOptionMarkerToLatin(letterMatch[1], false) : null;
+      if (!latin || !rowCells[1]) {
         isAllOptionRows = false;
         break;
       }
-      rowPairs.push({ letter: letterMatch[1].toUpperCase(), text: rowCells[1] });
+      rowPairs.push({ letter: latin, text: rowCells[1] });
     }
     if (isAllOptionRows && rowPairs.length >= 2) {
       rowPairs.sort((a, b) => a.letter.charCodeAt(0) - b.letter.charCodeAt(0));
@@ -878,17 +931,19 @@ function extractOptionsFromLayoutTables(segmentHtml: string): {
 }
 
 /**
- * Extracts multiple inline options placed on a single line like:
- * `A. 10   B. 20   C. 30   D. 40` or `a. satu b. dua c. tiga d. empat`.
+ * Extracts multiple inline options placed on a single line in any script, e.g.:
+ * `A. 10   B. 20   C. 30   D. 40` or `أ. كتاب   ب. قلم   ج. دفتر   د. حقيبة`.
  */
 function extractInlineOptionsFromLine(line: string): string[] {
-  const matches = Array.from(line.matchAll(/(?:^|\s)\(?([A-Ea-e])[\.\)]\s+/g));
+  const inlineRegex = new RegExp(
+    `(?:^|\\s)(?:\\(?(${MULTILINGUAL_OPTION_LETTER_CLASS})${OPTION_MARKER_SEPARATOR}|([Ⓐ-Ⓔⓐ-ⓔ])\\s+)`,
+    'gu'
+  );
+  const matches = Array.from(line.matchAll(inlineRegex));
   if (matches.length < 2) return [];
 
-  // Require sequence starting cleanly with A and B (case-consistent)
-  const firstLetter = matches[0][1].toUpperCase();
-  const secondLetter = matches[1][1].toUpperCase();
-  if (firstLetter !== 'A' || secondLetter !== 'B') return [];
+  const mappedLetters = matches.map((m) => normalizeOptionMarkerToLatin(m[1] || m[2] || '', false));
+  if (mappedLetters[0] !== 'A' || mappedLetters[1] !== 'B') return [];
 
   const extracted: string[] = [];
   for (let i = 0; i < matches.length; i++) {
@@ -906,77 +961,89 @@ function parseSingleQuestionSegment(
   sharedStimulusHtml?: string
 ): ParsedQuestionDraft | null {
   const plain = stripTagsToText(segmentHtml);
-  if (!plain || plain.length < 3) return null;
+  if (!plain || plain.length < 2) return null;
 
-  // Skip stray heading-only blocks (e.g. "PILIHAN GANDA", "SOAL URAIAN", "BAGIAN I")
+  // Skip stray heading-only blocks in any language (e.g. "PILIHAN GANDA", "SECTION A", "القسم الأول")
   if (
-    /^(?:bagian\s+[IVX\d]+|pilihan\s+ganda(?:\s+kompleks)?|soal\s+(?:essai|esai|uraian)|petunjuk\s+umum)\b/i.test(
+    /^(?:bagian\s+[IVX\d]+|section\s+[A-ZIVX\d]+|part\s+[A-ZIVX\d]+|pilihan\s+ganda(?:\s+kompleks)?|multiple\s+choice(?:\s+questions?)?|true\s*(?:or|\/)\s*false|soal\s+(?:essai|esai|uraian)|essay\s+(?:questions?|section)|petunjuk\s+umum|instructions?|directions?|القسم\s+(?:الأول|الثاني|الثالث)|اختيار\s+من\s+متعدد|الأسئلة\s+المقالية)\b/iu.test(
       plain
     ) &&
-    plain.length < 70 &&
+    plain.length < 80 &&
     !segmentContainsOptions(segmentHtml, plain)
   ) {
     return null;
   }
 
   let explicitKeyRaw = consolidated?.rawKey || '';
-  const keyMatch = plain.match(/(?:Kunci(?:\s+Jawaban)?|Jawaban)\s*[:=]\s*([^\n]+)/i);
+  const keyMatch = plain.match(new RegExp(`${MULTILINGUAL_KEY_LABEL_PATTERN}\\s*[:=：]\\s*([^\\n]+)`, 'iu'));
   if (keyMatch) {
     explicitKeyRaw = keyMatch[1].trim();
   }
 
   let pembahasan = consolidated?.pembahasan;
-  const pembMatch = plain.match(/(?:Pembahasan|Penjelasan)\s*[:=]\s*([^\n]+)/i);
+  const pembMatch = plain.match(
+    new RegExp(`${MULTILINGUAL_EXPLANATION_LABEL_PATTERN}\\s*[:=：]\\s*([^\\n]+)`, 'iu')
+  );
   if (pembMatch) {
     pembahasan = pembMatch[1].trim();
   }
 
   let explicitType: QuestionType | null = null;
-  const tipeLineMatch = plain.match(/\bTipe(?:\s+Soal)?\s*[:=]\s*([^\n]+)/i);
+  const tipeLineMatch = plain.match(new RegExp(`${MULTILINGUAL_TYPE_LABEL_PATTERN}\\s*[:=：]\\s*([^\\n]+)`, 'iu'));
   if (tipeLineMatch) {
     explicitType = normalizeTabularQuestionType(tipeLineMatch[1]);
   }
   if (!explicitType) {
-    if (/\b(?:PG[\s_-]*Kompleks|Pilihan\s*Ganda\s*Kompleks)\b/i.test(plain)) {
+    if (/(?:PG[\s_-]*Kompleks|Pilihan\s*Ganda\s*Kompleks|Multiple[\s_-]*Select|Multi[\s_-]*Select)/i.test(plain)) {
       explicitType = 'PG_KOMPLEKS';
-    } else if (/\b(?:Benar[\s_\/-]*Salah|True[\s_\/-]*False)\b/i.test(plain)) {
+    } else if (
+      /(?:Benar[\s_\/-]*Salah|True[\s_\/-]*False|Vrai[\s_\/-]*Faux|Verdadero[\s_\/-]*Falso|Richtig[\s_\/-]*Falsch|Do[gğ]ru[\s_\/-]*Yanl[ıi][sş]|صح(?:يح)?[\s_\/-]*خطأ|صواب[\s_\/-]*خطأ)/iu.test(
+        plain
+      )
+    ) {
       explicitType = 'BENAR_SALAH';
-    } else if (/\b(?:Esai|Uraian)\b/i.test(plain)) {
+    } else if (/(?:\(\s*(?:Esai|Essay|Uraian|Open\s*Ended|Short\s*Answer|مقالي)\s*\))/iu.test(plain)) {
       explicitType = 'ESAI';
     }
   }
 
-  const bobotMatch = plain.match(/\bBobot(?:\s+Nilai)?\s*[:=]\s*(\d{1,3})\b/i);
+  const bobotMatch = normalizeUnicodeDigits(plain).match(
+    new RegExp(`${MULTILINGUAL_WEIGHT_LABEL_PATTERN}\\s*[:=：]\\s*(\\d{1,3})\\b`, 'iu')
+  );
   const explicitBobot = bobotMatch
     ? Math.max(1, Math.min(100, Number(bobotMatch[1])))
     : null;
 
-  // Strip leading question marker: "1. ", "(1) ", "1) ", "Soal 1: "
-  let bodyHtml = segmentHtml.replace(
-    /^(\s*(?:<(?:p|div|strong|b)[^>]*>\s*)*)(?:Soal\s+(?:No\.?\s*)?\d{1,3}[\.\):]?|\(?\d{1,3}[\.\)])\s+/i,
-    '$1'
+  // Strip leading question marker: "1. ", "(1) ", "1) ", "Soal 1: ", "Question 1.", "١. ", "第1题"
+  const leadQStripRegex = new RegExp(
+    `^(\\s*(?:<(?:p|div|strong|b|h[1-6])[^>]*>\\s*)*)(?:(?:${MULTILINGUAL_QUESTION_PREFIX_WORDS})\\s*[0-9٠-٩۰-۹０-９]{1,3}[\\.\\):：]?|\\(?[0-9٠-٩۰-۹０-９]{1,3}[\\.\\)\\u3001\\uFF0E]|第[0-9٠-٩۰-۹０-９]{1,3}题|問[0-9٠-٩۰-۹０-９]{1,3})\\s*`,
+    'iu'
   );
+  let bodyHtml = segmentHtml.replace(leadQStripRegex, '$1');
 
-  // Strip Kunci / Pembahasan / Tipe / Bobot lines from body HTML (even when wrapped in <strong>/<em>/<span>)
+  // Strip Key / Explanation / Type / Weight metadata lines from body HTML
+  const metaLabelsPattern = `(?:${MULTILINGUAL_KEY_LABEL_PATTERN}|${MULTILINGUAL_TYPE_LABEL_PATTERN}|${MULTILINGUAL_WEIGHT_LABEL_PATTERN}|${MULTILINGUAL_EXPLANATION_LABEL_PATTERN})`;
   bodyHtml = bodyHtml
     .replace(
-      /<(p|div|li)\b[^>]*>\s*(?:<(?:strong|b|em|i|u|span)\b[^>]*>\s*)*(?:Kunci(?:\s+Jawaban)?|Jawaban|Tipe(?:\s+Soal)?|Bobot(?:\s+Nilai)?|Pembahasan|Penjelasan)\s*[:=][\s\S]*?<\/\1>/gi,
+      new RegExp(
+        `<(p|div|li)\\b[^>]*>\\s*(?:<(?:strong|b|em|i|u|span)\\b[^>]*>\\s*)*${metaLabelsPattern}\\s*[:=：][\\s\\S]*?<\\/\\1>`,
+        'giu'
+      ),
       ''
     )
-    .replace(/(?:Kunci(?:\s+Jawaban)?|Jawaban|Tipe(?:\s+Soal)?|Bobot(?:\s+Nilai)?|Pembahasan|Penjelasan)\s*[:=][^\n<]+/gi, '');
+    .replace(new RegExp(`${metaLabelsPattern}\\s*[:=：][^\\n<]+`, 'giu'), '');
 
   // Extract options from layout tables first (if present)
   const { htmlWithoutOptionTables, tableOptions } = extractOptionsFromLayoutTables(bodyHtml);
   bodyHtml = htmlWithoutOptionTables;
 
-  // Extract line-by-line options A-E (supporting lowercase a-e and inline multi-options)
+  // Extract line-by-line options in any script (supporting inline multi-options too)
   const plainForLines = stripTagsToText(bodyHtml);
   const lines = plainForLines
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
   const lineOptions: string[] = [];
-  const lineOptionRegex = /^\(?([A-Ea-e])[\.\)\]]\s+(.+)$/;
 
   for (const line of lines) {
     const inlineOpts = extractInlineOptionsFromLine(line);
@@ -984,8 +1051,8 @@ function parseSingleQuestionSegment(
       lineOptions.push(...inlineOpts);
       continue;
     }
-    const m = line.match(lineOptionRegex);
-    if (m) {
+    const m = line.match(LINE_OPTION_PREFIX_REGEX);
+    if (m && normalizeOptionMarkerToLatin(m[1], false)) {
       lineOptions.push(m[2].trim());
     }
   }
@@ -995,16 +1062,18 @@ function parseSingleQuestionSegment(
   // Strip extracted line options cleanly from bodyHtml so options never duplicate in stem
   if (lineOptions.length >= 2 && tableOptions.length < 2) {
     bodyHtml = bodyHtml
-      .replace(/<(p|div|li)[^>]*>\s*\(?[A-Ea-e][\.\)\]]\s+(?:(?!<\/?\1\b)[\s\S])*?<\/\1>/gi, '')
-      .replace(/(?:^|\n|<br\s*\/?>)\s*\(?[A-Ea-e][\.\)\]]\s+[^\n<]+/gi, '');
+      .replace(LINE_OPTION_STRIP_BLOCK_REGEX, '')
+      .replace(LINE_OPTION_STRIP_TEXT_REGEX, '');
   }
 
   // Classify QuestionType & keys
   const parsedKeyLetters = extractOptionLettersFromKey(explicitKeyRaw, opsi.length || 5);
   let tipe: QuestionType = explicitType || 'PG';
   if (!explicitType) {
-    if (opsi.length === 0) {
-      if (/^(?:benar|salah|true|false)$/i.test(explicitKeyRaw.trim())) {
+    if (opsi.length === 2 && isMultilingualBooleanOptionPair(opsi)) {
+      tipe = 'BENAR_SALAH';
+    } else if (opsi.length === 0) {
+      if (classifyMultilingualBoolean(explicitKeyRaw, false) !== null) {
         tipe = 'BENAR_SALAH';
       } else {
         tipe = 'ESAI';
@@ -1021,7 +1090,16 @@ function parseSingleQuestionSegment(
 
   if (tipe === 'BENAR_SALAH') {
     finalOpsi = ['Benar', 'Salah'];
-    kunciJawaban = /(?:salah|false)/i.test(explicitKeyRaw) ? ['Salah'] : ['Benar'];
+    const directBool = classifyMultilingualBoolean(explicitKeyRaw, true);
+    if (directBool) {
+      kunciJawaban = [directBool];
+    } else if (parsedKeyLetters.length === 1 && opsi.length === 2) {
+      const idx = parsedKeyLetters[0].charCodeAt(0) - 65;
+      const mappedOpt = classifyMultilingualBoolean(opsi[idx] || '', true);
+      kunciJawaban = [mappedOpt || (parsedKeyLetters[0] === 'B' ? 'Salah' : 'Benar')];
+    } else {
+      kunciJawaban = ['Benar'];
+    }
   } else if (tipe === 'ESAI') {
     finalOpsi = [];
     kunciJawaban = explicitKeyRaw ? [explicitKeyRaw] : [];
@@ -1042,13 +1120,14 @@ function parseSingleQuestionSegment(
     .replace(/<(strong|b|em|i|u|span)\b[^>]*>\s*(?:&nbsp;|\s|<br\s*\/?>)*<\/\1>/gi, '')
     .replace(/<(p|div)\b[^>]*>\s*(?:&nbsp;|\s|<br\s*\/?>)*<\/\1>/gi, '')
     .trim();
-  const stemHtml = trimmedBody || `<p>${escapeHtml(plain)}</p>`;
+  const rtlFallbackAttr = isPredominantlyRtl(plain) ? ' dir="rtl"' : '';
+  const stemHtml = trimmedBody || `<p${rtlFallbackAttr}>${escapeHtml(plain)}</p>`;
   const combinedHtml = sharedStimulusHtml
     ? `${sharedStimulusHtml}\n${stemHtml}`
     : stemHtml;
   const finalPertanyaanHtml = /<[a-z][\s\S]*>/i.test(combinedHtml)
     ? combinedHtml
-    : `<p>${escapeHtml(combinedHtml)}</p>`;
+    : `<p${isPredominantlyRtl(combinedHtml) ? ' dir="rtl"' : ''}>${escapeHtml(combinedHtml)}</p>`;
 
   const cognitive = detectCognitiveLevel(finalPertanyaanHtml, tipe);
   const kesulitan: 'Mudah' | 'Sedang' | 'Sulit' =
@@ -1066,32 +1145,5 @@ function parseSingleQuestionSegment(
 }
 
 function extractOptionLettersFromKey(rawKey: string, maxOptionCount: number): string[] {
-  if (!rawKey) return [];
-  const maxLetterIdx = Math.max(0, Math.min(4, maxOptionCount - 1));
-  const allowedLetters = Array.from({ length: maxLetterIdx + 1 }, (_, i) => getOptionLetter(i));
-
-  const cleaned = rawKey
-    .replace(/^(?:opsi|pilihan|huruf)\s+/i, '')
-    .trim();
-
-  // Compact multi-key like "AC" or "ABD"
-  const compact = cleaned.replace(/[\s,;/&|\-().]/g, '').toUpperCase();
-  if (/^[A-E]{2,5}$/.test(compact) && !/\b(?:dan|and)\b/i.test(cleaned)) {
-    const filtered = Array.from(new Set(compact.split('').filter((l) => allowedLetters.includes(l))));
-    if (filtered.length > 0) return filtered;
-  }
-
-  const tokens = cleaned
-    .split(/(?:[,;/&|]|\bdan\b|\band\b|\s+)+/i)
-    .map((t) => t.trim().toUpperCase())
-    .filter(Boolean);
-
-  const letters: string[] = [];
-  for (const tok of tokens) {
-    const m = tok.match(/^\(?([A-E])(?:[\.\)\]]|$)/);
-    if (m && allowedLetters.includes(m[1])) {
-      letters.push(m[1]);
-    }
-  }
-  return Array.from(new Set(letters));
+  return extractMultilingualOptionLetters(rawKey, maxOptionCount).letters;
 }
