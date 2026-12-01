@@ -38,12 +38,24 @@ registerRoute(
   })
 );
 
+// Force pure network on cache-busting update reloads (`?_pwa_v=` or `?_cb=`) so old HTML shells can never return.
+registerRoute(
+  ({ request, url }) =>
+    url.origin === self.location.origin &&
+    !url.pathname.startsWith('/api/') &&
+    (url.searchParams.has('_pwa_v') || url.searchParams.has('_cb')) &&
+    (request.mode === 'navigate' || request.destination === 'document' || url.pathname === '/'),
+  new NetworkOnly()
+);
+
 // Always check network first for HTML navigations & start_url ('/') so installed PWAs never boot stale UI
 // yet still satisfy browser offline start_url installability checks
 registerRoute(
   ({ request, url }) =>
     url.origin === self.location.origin &&
     !url.pathname.startsWith('/api/') &&
+    !url.searchParams.has('_pwa_v') &&
+    !url.searchParams.has('_cb') &&
     (request.mode === 'navigate' || request.destination === 'document' || url.pathname === '/'),
   new NetworkFirst({
     cacheName: PAGES_CACHE,
@@ -250,7 +262,17 @@ self.addEventListener('message', (event) => {
   if (event.data.type === 'SKIP_WAITING') {
     void self.skipWaiting();
   } else if (event.data.type === 'PURGE_CACHES') {
-    event.waitUntil(purgeOutdatedRuntimeCaches(true));
+    event.waitUntil(
+      purgeOutdatedRuntimeCaches(true).finally(() => {
+        try {
+          if (event.ports && event.ports[0]) {
+            event.ports[0].postMessage({ ok: true });
+          }
+        } catch {
+          // Ignore port close errors
+        }
+      })
+    );
   } else if (event.data.type === 'PING_VERSION_HEARTBEAT') {
     const reply = {
       type: 'VERSION_HEARTBEAT_REPLY',

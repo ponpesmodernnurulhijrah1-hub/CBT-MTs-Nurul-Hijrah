@@ -1884,9 +1884,11 @@ export function injectQuery(url, queryToInject) {
       }
       if (p === '/manifest.webmanifest') {
         res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-cache, must-revalidate, max-age=0');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
       } else if (p === '/' || p === '/index.html') {
-        res.setHeader('Cache-Control', 'no-cache, must-revalidate, max-age=0');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
       } else if (p === '/dev-sw.js' || p === '/version.json') {
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
         res.setHeader('Pragma', 'no-cache');
@@ -1899,8 +1901,20 @@ export function injectQuery(url, queryToInject) {
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distPath)) {
-      const noStoreFiles = new Set(['/sw.js', '/registerSW.js', '/version.json']);
-      const revalidateFiles = new Set(['/', '/index.html', '/manifest.webmanifest']);
+      const noStoreFiles = new Set([
+        '/',
+        '/index.html',
+        '/manifest.webmanifest',
+        '/sw.js',
+        '/registerSW.js',
+        '/version.json',
+      ]);
+      app.get(['/', '/index.html'], (_req, res) => {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+        res.sendFile(path.join(distPath, 'index.html'), { etag: false, lastModified: false });
+      });
       app.use(
         express.static(distPath, {
           setHeaders: (res, filePath) => {
@@ -1908,15 +1922,13 @@ export function injectQuery(url, queryToInject) {
             if (rel === '/manifest.webmanifest') {
               res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
             }
-            if (noStoreFiles.has(rel)) {
+            if (noStoreFiles.has(rel) || rel.endsWith('.html')) {
               res.setHeader(
                 'Cache-Control',
                 'no-store, no-cache, must-revalidate, proxy-revalidate'
               );
               res.setHeader('Pragma', 'no-cache');
               res.setHeader('Expires', '0');
-            } else if (revalidateFiles.has(rel) || rel.endsWith('.html')) {
-              res.setHeader('Cache-Control', 'no-cache, must-revalidate, max-age=0');
             } else if (rel.startsWith('/assets/')) {
               res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
             }
@@ -1932,8 +1944,10 @@ export function injectQuery(url, queryToInject) {
           res.status(404).end();
           return;
         }
-        res.setHeader('Cache-Control', 'no-cache, must-revalidate, max-age=0');
-        res.sendFile(path.join(distPath, 'index.html'));
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+        res.sendFile(path.join(distPath, 'index.html'), { etag: false, lastModified: false });
       });
     } else {
       console.error(`[Server] Peringatan: direktori produksi "${distPath}" tidak ditemukan. Jalankan "npm run build" terlebih dahulu.`);

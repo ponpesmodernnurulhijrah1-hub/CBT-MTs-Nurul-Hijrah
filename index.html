@@ -194,6 +194,22 @@
           }
 
           // Cross-check authoritative server version manifest immediately with strict 5s timeout so slow cold starts never stall boot.
+          var parseTuple = function (ver) {
+            var parts = String(ver || '').match(/\d+/g);
+            return parts ? parts.map(Number) : [];
+          };
+          var isNewerVer = function (cand, curr) {
+            if (!cand || !curr || cand === curr) return false;
+            var a = parseTuple(cand);
+            var b = parseTuple(curr);
+            var len = Math.max(a.length, b.length);
+            for (var k = 0; k < len; k++) {
+              var va = a[k] || 0;
+              var vb = b[k] || 0;
+              if (va !== vb) return va > vb;
+            }
+            return false;
+          };
           var verifyServer = function (endpoint) {
             var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
             var timerId = controller
@@ -209,7 +225,14 @@
               .then(function (r) {
                 if (timerId !== null) clearTimeout(timerId);
                 if (!r.ok) throw new Error('Manifest unavailable');
-                return r.json();
+                var ct = (r.headers && r.headers.get('content-type')) || '';
+                return r.text().then(function (txt) {
+                  var trimmed = (txt || '').trim();
+                  if (ct.toLowerCase().indexOf('text/html') !== -1 || /^<!doctype|^<html/i.test(trimmed)) {
+                    throw new Error('Unexpected HTML manifest');
+                  }
+                  return JSON.parse(trimmed);
+                });
               })
               .catch(function (err) {
                 if (timerId !== null) clearTimeout(timerId);
@@ -230,6 +253,9 @@
                   : typeof manifest.buildId === 'string'
                     ? manifest.buildId.trim()
                     : '';
+              if (srvVer && isNewerVer(CURRENT_VERSION, srvVer)) {
+                return;
+              }
               var storedVer = null;
               try {
                 storedVer = localStorage.getItem(VERSION_KEY);

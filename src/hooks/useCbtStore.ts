@@ -1701,10 +1701,16 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
             remotePulseHashRef.current = remoteHash;
             setPulseBuildHash(remoteHash);
           }
-          // If this device runs a newer release (or a verified newer buildHash of the same release),
+          // If this live host runs a newer release (or verified newer buildHash of the same release),
           // bump cloud pulse forward so every other installed PWA/browser immediately receives the update!
+          // Skip ephemeral localhost test browsers so unpublished local checks never notify external PWAs prematurely.
+          const isLoopbackHost =
+            typeof window !== 'undefined' &&
+            (window.location?.hostname === 'localhost' ||
+              window.location?.hostname === '127.0.0.1');
           if (
             !pulseBootSyncedRef.current &&
+            !isLoopbackHost &&
             (typeof navigator === 'undefined' || navigator.onLine)
           ) {
             const canAdvanceImmediately = shouldAdvanceCloudSyncPulse({

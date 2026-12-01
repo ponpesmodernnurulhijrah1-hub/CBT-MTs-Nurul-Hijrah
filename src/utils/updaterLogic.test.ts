@@ -389,19 +389,52 @@ test('shouldAdvanceCloudSyncPulse advances newer releases and server-confirmed h
   );
 });
 
-test('resolveServerManifestCandidates prioritizes same-origin /api/version, /version.json, then public fallback origins', () => {
-  const candidates = resolveServerManifestCandidates(
-    [
-      'https://app.example.com/api/version',
-      'https://shared.example.com/api/version',
-      'https://app.example.com/api/version',
-    ],
-    'https://app.example.com'
-  );
-  assert.deepEqual(candidates, [
+test('resolveServerManifestCandidates resolves strict same-origin /api/version and /version.json', () => {
+  assert.deepEqual(resolveServerManifestCandidates('https://app.example.com'), [
     { url: 'https://app.example.com/api/version', source: '/api/version' },
     { url: 'https://app.example.com/version.json', source: '/version.json' },
-    { url: 'https://shared.example.com/api/version', source: '/api/version' },
+  ]);
+  assert.deepEqual(resolveServerManifestCandidates(null), [
+    { url: '/api/version', source: '/api/version' },
+    { url: '/version.json', source: '/version.json' },
   ]);
 });
+
+test('resolveRemotePulseUpdateTarget and diagnoseVersionSync avoid reload loops when live same-origin /api/version confirms host is not yet republished', () => {
+  const pendingHostRes = resolveRemotePulseUpdateTarget({
+    clientVersion: '2026.11.30-v21',
+    clientBuildHash: 'hash_v21',
+    pulseVersion: '2026.12.01-v23',
+    pulseBuildHash: 'hash_v23',
+    manifestVersion: '2026.11.30-v21',
+    manifestBuildHash: 'hash_v21',
+    manifestSource: '/api/version',
+  });
+  assert.equal(pendingHostRes.shouldUpdate, false);
+
+  const diag = diagnoseVersionSync({
+    clientVersion: '2026.11.30-v21',
+    clientBuildHash: 'hash_v21',
+    serverVersion: '2026.11.30-v21',
+    serverBuildHash: 'hash_v21',
+    serverSource: '/api/version',
+    pulseVersion: '2026.12.01-v23',
+    pulseBuildHash: 'hash_v23',
+  });
+  assert.equal(diag.status, 'host_pending_deploy');
+  assert.equal(diag.isSynced, false);
+
+  // If live /api/version HAS v23 while client is on v21 -> must update immediately
+  const liveHostUpdated = resolveRemotePulseUpdateTarget({
+    clientVersion: '2026.11.30-v21',
+    clientBuildHash: 'hash_v21',
+    pulseVersion: '2026.12.01-v23',
+    pulseBuildHash: 'hash_v23',
+    manifestVersion: '2026.12.01-v23',
+    manifestBuildHash: 'hash_v23',
+    manifestSource: '/api/version',
+  });
+  assert.equal(liveHostUpdated.shouldUpdate, true);
+});
+
 

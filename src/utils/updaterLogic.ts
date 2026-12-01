@@ -283,6 +283,7 @@ export function resolveRemotePulseUpdateTarget(params: {
   pulseBuildHash?: string | null;
   manifestVersion?: string | null;
   manifestBuildHash?: string | null;
+  manifestSource?: '/api/version' | '/version.json' | 'sse' | null;
   alreadyReloadedTarget?: string | null;
   alreadyReloadedBuildId?: string | null;
   versionReloadAttempts?: number;
@@ -297,6 +298,23 @@ export function resolveRemotePulseUpdateTarget(params: {
   const pulseHash = (params.pulseBuildHash || '').trim();
   const manifestVer = (params.manifestVersion || '').trim();
   const manifestHash = (params.manifestBuildHash || '').trim();
+
+  // If the current origin's LIVE `/api/version` (never cached by SW) explicitly confirms this
+  // host server itself is still serving the exact same bundle as the client (`manifestVer === clientVer`
+  // and matching hash), reloading this URL cannot obtain a newer release from another host.
+  const sameOriginServerConfirmedUnchanged = Boolean(
+    params.manifestSource === '/api/version' &&
+      manifestVer &&
+      manifestVer === clientVer &&
+      (!manifestHash || !clientHash || manifestHash === clientHash)
+  );
+  if (sameOriginServerConfirmedUnchanged) {
+    return {
+      shouldUpdate: false,
+      effectiveVersion: manifestVer,
+      effectiveBuildHash: manifestHash || undefined,
+    };
+  }
 
   const effectiveVersion = resolveMonotonicPulseVersion(
     manifestVer || clientVer,
@@ -400,6 +418,7 @@ export type VersionSyncDiagnosisStatus =
   | 'stale_version'
   | 'stale_hash'
   | 'stale_pulse'
+  | 'host_pending_deploy'
   | 'client_ahead'
   | 'offline_or_unreachable';
 
@@ -425,6 +444,7 @@ export function diagnoseVersionSync(params: {
   clientBuildHash: string;
   serverVersion?: string | null;
   serverBuildHash?: string | null;
+  serverSource?: '/api/version' | '/version.json' | 'sse' | null;
   pulseVersion?: string | null;
   pulseBuildHash?: string | null;
 }): VersionSyncDiagnosis {
@@ -511,6 +531,20 @@ export function diagnoseVersionSync(params: {
   }
 
   if (pulseVer && isNewerAppVersion(pulseVer, clientVer)) {
+    if (params.serverSource === '/api/version' && serverVer === clientVer) {
+      return {
+        status: 'host_pending_deploy',
+        isSynced: false,
+        headline: 'Server Alamat Ini Belum Diperbarui ke Rilis Baru',
+        explanation: `Perangkat lain sudah menjalankan v${pulseVer}, namun server pada alamat ini masih melayani v${clientVer}. Jika memakai link Share, lakukan publikasi/Share ulang terlebih dahulu atau buka URL terbaru.`,
+        clientVersion: clientVer,
+        serverVersion: serverVer,
+        clientBuildHash: clientHash,
+        serverBuildHash: serverHash,
+        pulseVersion: pulseVer,
+        pulseBuildHash: pulseHash,
+      };
+    }
     return {
       status: 'stale_pulse',
       isSynced: false,
@@ -581,36 +615,18 @@ export function shouldAdvanceCloudSyncPulse(params: {
 }
 
 /**
- * Builds an ordered, deduplicated list of manifest endpoints combining `/api/version`
- * candidates (same-origin + public origins) and same-origin `/version.json`.
+ * Builds an ordered, deduplicated list of same-origin manifest endpoints (`/api/version` then `/version.json`).
+ * Keeping manifest checks same-origin ensures a client only tries to update from the server
+ * that will actually serve its reloaded HTML & assets.
  */
 export function resolveServerManifestCandidates(
-  apiVersionUrls: string[],
   sameOrigin?: string | null
 ): Array<{ url: string; source: '/api/version' | '/version.json' }> {
-  const seen = new Set<string>();
-  const out: Array<{ url: string; source: '/api/version' | '/version.json' }> = [];
-
-  const push = (url: string, source: '/api/version' | '/version.json') => {
-    const clean = (url || '').trim();
-    if (!clean || seen.has(clean)) return;
-    seen.add(clean);
-    out.push({ url: clean, source });
-  };
-
-  if (apiVersionUrls.length > 0) {
-    push(apiVersionUrls[0], '/api/version');
-  } else {
-    push('/api/version', '/api/version');
-  }
-
   const normalizedOrigin = (sameOrigin || '').trim().replace(/\/+$/, '');
-  push(normalizedOrigin ? `${normalizedOrigin}/version.json` : '/version.json', '/version.json');
-
-  for (let i = 1; i < apiVersionUrls.length; i++) {
-    push(apiVersionUrls[i], '/api/version');
-  }
-
-  return out;
+  const prefix = /^https?:\/\//i.test(normalizedOrigin) ? normalizedOrigin : '';
+  return [
+    { url: `${prefix}/api/version`, source: '/api/version' },
+    { url: `${prefix}/version.json`, source: '/version.json' },
+  ];
 }
 

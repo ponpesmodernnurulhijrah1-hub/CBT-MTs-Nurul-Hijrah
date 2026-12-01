@@ -18,7 +18,7 @@ import {
   shouldTriggerAppUpdate,
   type VersionSyncDiagnosis,
 } from '../utils/updaterLogic';
-import { fetchWithTimeout, resolveAiEndpointUrls } from '../utils/connectionUtils';
+import { fetchWithTimeout } from '../utils/connectionUtils';
 
 interface VersionPayload {
   version?: string;
@@ -104,25 +104,62 @@ async function inspectSwAndCaches(): Promise<ServiceWorkerDiagnosticInfo> {
   return info;
 }
 
-async function clearAllStaleAppCaches(unregisterServiceWorkers: boolean): Promise<void> {
+async function sendPurgeAckToSw(sw: ServiceWorker | null | undefined): Promise<void> {
+  if (!sw) return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const timer = window.setTimeout(done, 550);
+    try {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => {
+        window.clearTimeout(timer);
+        try {
+          ch.port1.close();
+        } catch {
+          // Ignore
+        }
+        done();
+      };
+      sw.postMessage({ type: 'PURGE_CACHES' }, [ch.port2]);
+    } catch {
+      window.clearTimeout(timer);
+      done();
+    }
+  });
+}
+
+async function clearAllStaleAppCaches(
+  unregisterServiceWorkers: boolean,
+  purgeAllCaches = false
+): Promise<void> {
   try {
     if ('serviceWorker' in navigator) {
       const registrations = await navigator.serviceWorker.getRegistrations().catch(() => []);
-      for (const reg of registrations) {
-        try {
-          reg.active?.postMessage({ type: 'PURGE_CACHES' });
-          reg.waiting?.postMessage({ type: 'SKIP_WAITING' });
-        } catch {
-          // Ignore postMessage errors
-        }
-        if (unregisterServiceWorkers) {
+      await Promise.all(
+        registrations.map(async (reg) => {
           try {
-            await reg.unregister();
+            reg.waiting?.postMessage({ type: 'SKIP_WAITING' });
           } catch {
-            // Ignore unregister errors
+            // Ignore postMessage errors
           }
-        }
-      }
+          await Promise.all([
+            sendPurgeAckToSw(reg.active),
+            sendPurgeAckToSw(reg.waiting),
+          ]);
+          if (unregisterServiceWorkers) {
+            try {
+              await reg.unregister();
+            } catch {
+              // Ignore unregister errors
+            }
+          }
+        })
+      );
     }
   } catch {
     // Ignore SW errors
@@ -132,7 +169,9 @@ async function clearAllStaleAppCaches(unregisterServiceWorkers: boolean): Promis
     if ('caches' in window) {
       const keys = await window.caches.keys();
       await Promise.all(
-        keys.filter((k) => shouldPurgeCacheName(k)).map((k) => window.caches.delete(k))
+        keys
+          .filter((k) => purgeAllCaches || shouldPurgeCacheName(k))
+          .map((k) => window.caches.delete(k))
       );
     }
   } catch {
@@ -146,10 +185,7 @@ export async function fetchServerVersionManifest(): Promise<{
 } | null> {
   const cb = Date.now();
   const sameOrigin = typeof window !== 'undefined' ? window.location?.origin || null : null;
-  const candidates = resolveServerManifestCandidates(
-    resolveAiEndpointUrls('/api/version'),
-    sameOrigin
-  );
+  const candidates = resolveServerManifestCandidates(sameOrigin);
 
   for (const candidate of candidates) {
     try {
@@ -257,6 +293,7 @@ export function useAppUpdater(
       buildId?: string;
       buildHash?: string;
       forceCacheBreak?: boolean;
+      forceUniqueToken?: boolean;
     }) => {
       if (hasTriggeredRef.current) return;
       hasTriggeredRef.current = true;
@@ -271,6 +308,13 @@ export function useAppUpdater(
       }
 
       try {
+        // Clear any stale pre-boot reload guard keys so fresh navigation is never suppressed
+        for (let i = window.sessionStorage.length - 1; i >= 0; i--) {
+          const k = window.sessionStorage.key(i);
+          if (k && k.startsWith('cbt_preboot_reload_')) {
+            window.sessionStorage.removeItem(k);
+          }
+        }
         if (targetVersion) {
           window.localStorage.setItem(APP_VERSION_STORAGE_KEY, targetVersion);
           window.sessionStorage.setItem(RELOADED_VERSION_STORAGE_KEY, targetVersion);
@@ -298,34 +342,28 @@ export function useAppUpdater(
       setIsReloading(true);
 
       const shouldUnregisterSw = Boolean(targetVersion || targetBuild || target?.forceCacheBreak);
-      const cacheKey = targetBuild || targetVersion || String(Date.now());
+      const baseKey = targetBuild || targetVersion || String(Date.now());
+      const cacheKey = target?.forceUniqueToken
+        ? `${baseKey}-${Date.now().toString(36)}`
+        : baseKey;
 
-      clearAllStaleAppCaches(shouldUnregisterSw)
-        .then(async () => {
+      clearAllStaleAppCaches(shouldUnregisterSw, Boolean(target?.forceUniqueToken)).finally(() => {
+        if (reloadTimerRef.current !== null) window.clearTimeout(reloadTimerRef.current);
+        reloadTimerRef.current = window.setTimeout(() => {
+          reloadTimerRef.current = null;
           if (shouldUnregisterSw) {
-            try {
-              await fetchWithTimeout(
-                buildCacheBustUrl(window.location.href, cacheKey),
-                { cache: 'reload' },
-                4500
-              );
-            } catch {
-              // Ignore warm-fetch failures when offline or slow
-            }
+            const bustUrl = buildCacheBustUrl(window.location.href, cacheKey);
+            window.location.replace(bustUrl);
+          } else {
+            window.location.reload();
           }
-        })
-        .finally(() => {
-          if (reloadTimerRef.current !== null) window.clearTimeout(reloadTimerRef.current);
-          reloadTimerRef.current = window.setTimeout(() => {
-            reloadTimerRef.current = null;
-            if (shouldUnregisterSw) {
-              const bustUrl = buildCacheBustUrl(window.location.href, cacheKey);
-              window.location.replace(bustUrl);
-            } else {
-              window.location.reload();
-            }
-          }, 350);
-        });
+          // Failsafe recovery if a platform blocks location.replace
+          window.setTimeout(() => {
+            hasTriggeredRef.current = false;
+            setIsReloading(false);
+          }, 3500);
+        }, 120);
+      });
     },
     []
   );
@@ -406,6 +444,7 @@ export function useAppUpdater(
         pulseBuildHash: pulseHash,
         manifestVersion: authVer || serverVersionKnown || null,
         manifestBuildHash: authHash || serverHashKnown || null,
+        manifestSource: manifest?.source ?? serverManifest.source,
         alreadyReloadedTarget,
         alreadyReloadedBuildId,
         versionReloadAttempts:
@@ -455,6 +494,7 @@ export function useAppUpdater(
     remotePulseBuildHash,
     serverManifest.version,
     serverManifest.buildHash,
+    serverManifest.source,
     triggerSmoothReload,
   ]);
 
@@ -852,11 +892,16 @@ export function useAppUpdater(
               version: targetVer || APP_VERSION,
               buildHash: serverHash || undefined,
               forceCacheBreak: true,
+              forceUniqueToken: forceRefreshEvenIfSameVersion,
             });
             return 'updated';
           }
         } else if (forceRefreshEvenIfSameVersion) {
-          triggerSmoothReload({ version: APP_VERSION, forceCacheBreak: true });
+          triggerSmoothReload({
+            version: APP_VERSION,
+            forceCacheBreak: true,
+            forceUniqueToken: true,
+          });
           return 'updated';
         }
         return 'up-to-date';
@@ -867,13 +912,20 @@ export function useAppUpdater(
     [remotePulseVersion, triggerSmoothReload]
   );
 
-  // Explicit force-reset button in diagnostics UI: clears reload retry guards + all caches + reloads
+  // Explicit force-reset button in diagnostics UI: clears ALL reload retry guards + all caches + SW + reloads live
   const forceHardResetAndReload = useCallback(async () => {
     if (examActiveRef.current) {
       setUpdateAvailable(true);
       return;
     }
+    setIsCheckingUpdate(true);
     try {
+      for (let i = window.sessionStorage.length - 1; i >= 0; i--) {
+        const k = window.sessionStorage.key(i);
+        if (k && (k.startsWith('cbt_preboot_reload_') || k.startsWith('cbt_sw_heartbeat_reloaded_'))) {
+          window.sessionStorage.removeItem(k);
+        }
+      }
       window.sessionStorage.removeItem(RELOADED_VERSION_STORAGE_KEY);
       window.sessionStorage.removeItem(RELOADED_BUILD_STORAGE_KEY);
       window.sessionStorage.removeItem(RELOAD_ATTEMPTS_STORAGE_KEY);
@@ -884,11 +936,18 @@ export function useAppUpdater(
     } catch {
       // Ignore storage errors
     }
+    const freshManifest = await fetchServerVersionManifest().catch(() => null);
+    const freshVer = freshManifest ? (freshManifest.payload.version || '').trim() : '';
+    const freshHash = freshManifest
+      ? (freshManifest.payload.buildHash || freshManifest.payload.buildId || '').trim()
+      : '';
     hasTriggeredRef.current = false;
+    setIsCheckingUpdate(false);
     triggerSmoothReload({
-      version: serverManifest.version || APP_VERSION,
-      buildHash: serverManifest.buildHash || String(Date.now()),
+      version: freshVer || serverManifest.version || APP_VERSION,
+      buildHash: freshHash || serverManifest.buildHash || String(Date.now()),
       forceCacheBreak: true,
+      forceUniqueToken: true,
     });
   }, [serverManifest.buildHash, serverManifest.version, triggerSmoothReload]);
 
@@ -899,12 +958,14 @@ export function useAppUpdater(
         clientBuildHash: APP_BUILD_HASH,
         serverVersion: serverManifest.version,
         serverBuildHash: serverManifest.buildHash,
+        serverSource: serverManifest.source,
         pulseVersion: remotePulseVersion,
         pulseBuildHash: remotePulseBuildHash,
       }),
     [
       serverManifest.version,
       serverManifest.buildHash,
+      serverManifest.source,
       remotePulseVersion,
       remotePulseBuildHash,
     ]
