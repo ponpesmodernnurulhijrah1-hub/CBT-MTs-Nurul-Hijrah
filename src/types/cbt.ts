@@ -90,6 +90,12 @@ export interface Question {
   createdAt: string;
 }
 
+export interface SyncMutationOutcome {
+  syncedToCloud: boolean;
+  queued: boolean;
+  errorMessage?: string;
+}
+
 export interface ExamSchedule {
   id: string;
   judulUjian: string;
@@ -100,6 +106,8 @@ export interface ExamSchedule {
   aktif: boolean;
   acakSoal: boolean;
   questionsSnapshot: Question[]; // Deep snapshot saved when schedule is created/updated
+  snapshotChunkIds?: string[]; // Populated in Firestore only when exam payload > 750 KB
+  snapshotQuestionCount?: number;
   createdBy: string;
   createdAt: string;
   updatedAt?: string;

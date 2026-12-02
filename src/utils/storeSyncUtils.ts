@@ -2,6 +2,10 @@ export const PENDING_DELETE_TTL_MS = 15_000;
 export const FIRESTORE_BATCH_LIMIT = 400;
 export const FIRESTORE_SAFE_BATCH_MAX_BYTES = 2_500_000; // Stay safely under Firestore 10 MiB WriteBatch RPC limit
 export const FIRESTORE_SAFE_DOC_MAX_BYTES = 950_000; // Stay safely under Firestore 1 MiB single document limit
+export const EXAM_CHUNK_COLLECTION = 'exam_question_chunks';
+export const EXAM_INLINE_MAX_BYTES = 750_000;
+export const EXAM_CHUNK_MAX_BYTES = 550_000;
+export const MAX_SYNC_QUEUE_ITEMS = 500;
 
 /**
  * Estimates UTF-8 JSON byte payload size for Firestore documents and batches.
@@ -184,7 +188,7 @@ export function deriveSyncStatus(params: {
 export function enqueuePendingMutation(
   queue: PendingSyncMutation[],
   mutation: PendingSyncMutation,
-  maxItems: number = 120
+  maxItems: number = MAX_SYNC_QUEUE_ITEMS
 ): PendingSyncMutation[] {
   const deduped = queue.filter((item) => {
     if (mutation.type === 'set' || mutation.type === 'delete') {
@@ -197,7 +201,167 @@ export function enqueuePendingMutation(
     return item.opId !== mutation.opId;
   });
   const next = [...deduped, mutation];
-  return next.length > maxItems ? next.slice(next.length - maxItems) : next;
+  if (next.length <= maxItems) return next;
+  // Preserve high-priority exam & result submissions before trimming older mutations
+  const isCritical = (op: PendingSyncMutation) =>
+    op.colName === 'results' || op.colName === 'exams' || op.colName === EXAM_CHUNK_COLLECTION;
+  const critical = next.filter(isCritical);
+  const regular = next.filter((op) => !isCritical(op));
+  const combined = [...regular.slice(Math.max(0, regular.length - Math.max(0, maxItems - critical.length))), ...critical];
+  return combined.length > maxItems ? combined.slice(combined.length - maxItems) : combined;
+}
+
+/**
+ * Atomically removes a completed or permanently rejected mutation by its unique opId
+ * so concurrent enqueues arriving while an async flush is in flight are never lost.
+ */
+export function removePendingMutationByOpId(
+  queue: PendingSyncMutation[],
+  opId: string
+): PendingSyncMutation[] {
+  return queue.filter((item) => item.opId !== opId);
+}
+
+/**
+ * Sanitizes and bounds an ExamResult payload before Firestore / queue persistence.
+ */
+export function prepareExamResultForSync(result: ExamResult): ExamResult {
+  const cleaned = removeUndefinedFields(result);
+  const cappedHistory = Array.isArray(cleaned.violationHistory)
+    ? cleaned.violationHistory.slice(-50)
+    : undefined;
+  return {
+    ...cleaned,
+    namaSiswa: String(cleaned.namaSiswa || '').trim().slice(0, 120),
+    kelas: String(cleaned.kelas || '').trim().slice(0, 60),
+    alasanSubmit: cleaned.alasanSubmit ? String(cleaned.alasanSubmit).slice(0, 300) : cleaned.alasanSubmit,
+    ...(cappedHistory ? { violationHistory: cappedHistory } : {}),
+  };
+}
+
+export interface PreparedExamFirestorePayload {
+  isChunked: boolean;
+  examDoc: Record<string, unknown>;
+  chunkEntries: Array<{ id: string; data: Record<string, unknown> }>;
+}
+
+/**
+ * Serializes an ExamSchedule for Firestore cleanly:
+ * - Exams <= 750 KB store `questionsSnapshot` inline in a single document.
+ * - Image-heavy exams > 750 KB transparently split `questionsSnapshot` into `exam_question_chunks`
+ *   so publishing or toggling an exam NEVER fails with DOC_TOO_LARGE.
+ */
+export function prepareExamScheduleForFirestore(
+  exam: ExamSchedule,
+  inlineMaxBytes: number = EXAM_INLINE_MAX_BYTES,
+  chunkMaxBytes: number = EXAM_CHUNK_MAX_BYTES
+): PreparedExamFirestorePayload {
+  const cleaned = removeUndefinedFields({ ...exam });
+  delete cleaned.snapshotChunkIds;
+  delete cleaned.snapshotQuestionCount;
+
+  const inlineBytes = estimateJsonByteSize(cleaned);
+  if (inlineBytes <= inlineMaxBytes || !Array.isArray(cleaned.questionsSnapshot) || cleaned.questionsSnapshot.length === 0) {
+    return {
+      isChunked: false,
+      examDoc: cleaned as unknown as Record<string, unknown>,
+      chunkEntries: [],
+    };
+  }
+
+  const questionEntries = cleaned.questionsSnapshot.map((q) => ({
+    id: q.id,
+    data: removeUndefinedFields(q),
+  }));
+  const grouped = chunkEntriesBySizeAndCount(questionEntries, 40, chunkMaxBytes);
+  const chunkEntries = grouped.map((group, index) => {
+    const chunkId = `${cleaned.id}__c_${index}`;
+    return {
+      id: chunkId,
+      data: {
+        id: chunkId,
+        examId: cleaned.id,
+        index,
+        questions: group.map((g) => g.data),
+      } as Record<string, unknown>,
+    };
+  });
+
+  const examDoc: Record<string, unknown> = {
+    ...(cleaned as unknown as Record<string, unknown>),
+    questionsSnapshot: [],
+    snapshotChunkIds: chunkEntries.map((c) => c.id),
+    snapshotQuestionCount: cleaned.questionsSnapshot.length,
+  };
+
+  return {
+    isChunked: true,
+    examDoc,
+    chunkEntries,
+  };
+}
+
+/**
+ * Re-assembles a chunked ExamSchedule document fetched from Firestore using chunk cache/map.
+ */
+export function reassembleExamScheduleFromChunks(
+  rawExam: Record<string, unknown>,
+  chunksById: Map<string, Question[]>,
+  fallbackQuestions?: Question[]
+): ExamSchedule {
+  const inlineQuestions = Array.isArray(rawExam.questionsSnapshot)
+    ? (rawExam.questionsSnapshot as Question[])
+    : [];
+  const chunkIds = Array.isArray(rawExam.snapshotChunkIds)
+    ? rawExam.snapshotChunkIds.map((id) => String(id)).filter(Boolean)
+    : [];
+
+  let resolvedQuestions = inlineQuestions;
+  if (inlineQuestions.length === 0 && chunkIds.length > 0) {
+    const assembled: Question[] = [];
+    let allFound = true;
+    for (const cid of chunkIds) {
+      const part = chunksById.get(cid);
+      if (part && Array.isArray(part)) {
+        assembled.push(...part);
+      } else {
+        allFound = false;
+      }
+    }
+    if (assembled.length > 0 && (allFound || !fallbackQuestions?.length)) {
+      resolvedQuestions = assembled;
+    } else if (fallbackQuestions && fallbackQuestions.length > 0) {
+      resolvedQuestions = fallbackQuestions;
+    }
+  }
+
+  return {
+    ...(rawExam as unknown as ExamSchedule),
+    kelasTarget: Array.isArray(rawExam.kelasTarget)
+      ? (rawExam.kelasTarget as string[])
+      : ['Semua Kelas'],
+    questionsSnapshot: resolvedQuestions,
+  };
+}
+
+/**
+ * Ensures cached app state stays safely under browser localStorage quota (~2.8 MB)
+ * so critical pending submission queues (`SYNC_QUEUE_LS_KEY`) are never starved by image-heavy question banks.
+ */
+export function compactStateForLocalStorage<
+  T extends { questions?: Question[]; liveStreams?: unknown[] }
+>(state: T, maxBytes: number = 2_800_000): T {
+  const compactBase = {
+    ...state,
+    liveStreams: [],
+  } as T;
+  if (estimateJsonByteSize(compactBase) <= maxBytes) {
+    return compactBase;
+  }
+  return {
+    ...compactBase,
+    questions: [],
+  };
 }
 
 export function getTeacherSubjects(teacher: Pick<TeacherAccount, 'mataPelajaran' | 'mataPelajaranList'>): string[] {

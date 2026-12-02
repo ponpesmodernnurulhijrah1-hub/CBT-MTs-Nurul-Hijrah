@@ -3,6 +3,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocFromServer,
   getDocsFromServer,
   limit,
@@ -10,12 +11,12 @@ import {
   orderBy,
   query,
   setDoc,
-  waitForPendingWrites,
   writeBatch,
 } from 'firebase/firestore';
 import { db } from '../config/firebase';
 import {
   type ConnectionPhase,
+  ConnectionTimeoutError,
   DEFAULT_CONNECTION_TIMEOUT_MS,
   MAX_AUTO_RETRY_ATTEMPTS,
   computeRetryDelayMs,
@@ -33,6 +34,7 @@ import type {
   SubjectItem,
   SyncLogEntry,
   SyncLogStatus,
+  SyncMutationOutcome,
   SyncStatusInfo,
   TeacherAccount,
   UserRole,
@@ -43,12 +45,14 @@ import {
   createExamWithSnapshot,
 } from '../utils/examLogic';
 import {
+  EXAM_CHUNK_COLLECTION,
   FIRESTORE_SAFE_DOC_MAX_BYTES,
   MAX_SYNC_LOGS,
   cascadeClassRename,
   cascadeSubjectRename,
   chunkArray,
   chunkEntriesBySizeAndCount,
+  compactStateForLocalStorage,
   createSyncLogEntry,
   deriveSyncStatus,
   enqueuePendingMutation,
@@ -58,6 +62,10 @@ import {
   inferSyncMetadataFromLabel,
   isPermanentFirestoreError,
   mergeAndSortSyncLogs,
+  prepareExamResultForSync,
+  prepareExamScheduleForFirestore,
+  reassembleExamScheduleFromChunks,
+  removePendingMutationByOpId,
   removeUndefinedFields,
   shouldSeedInitialDatabase,
   type PendingSyncMutation,
@@ -67,7 +75,12 @@ import {
   resolveMonotonicPulseVersion,
   shouldAdvanceCloudSyncPulse,
 } from '../utils/updaterLogic';
-import { pruneExpiredMapEntries } from '../utils/concurrencyUtils';
+import {
+  computeJitteredRetryDelayMs,
+  pruneExpiredMapEntries,
+  runWithConcurrencyLimit,
+  shouldReconcileStaleSnapshotPending,
+} from '../utils/concurrencyUtils';
 
 const LS_KEY = 'cbt_mts_nurul_hijrah_db_v2';
 const SEEDED_LS_KEY = 'cbt_mts_nurul_hijrah_seeded_v2';
@@ -264,14 +277,17 @@ function loadLocalState(): CbtDatabaseState | null {
 }
 
 function saveLocalState(state: CbtDatabaseState) {
+  const compact = compactStateForLocalStorage(state);
   try {
-    const compact: CbtDatabaseState = {
-      ...state,
-      liveStreams: [],
-    };
     localStorage.setItem(LS_KEY, JSON.stringify(compact));
   } catch {
-    // Handle quota exceeded gracefully
+    // Quota fallback: strip heavy question bank cache before retrying so results/exams stay safe
+    try {
+      localStorage.removeItem(LS_KEY);
+      localStorage.setItem(LS_KEY, JSON.stringify({ ...compact, questions: [] }));
+    } catch {
+      // Handle storage restriction gracefully
+    }
   }
 }
 
@@ -294,7 +310,14 @@ function savePendingQueue(queue: PendingSyncMutation[]) {
       localStorage.setItem(SYNC_QUEUE_LS_KEY, JSON.stringify(queue));
     }
   } catch {
-    // Ignore storage quota errors
+    // Critical recovery: evict bulky question-bank/log caches so student submissions are NEVER dropped
+    try {
+      localStorage.removeItem(LS_KEY);
+      localStorage.removeItem(SYNC_LOGS_LS_KEY);
+      localStorage.setItem(SYNC_QUEUE_LS_KEY, JSON.stringify(queue));
+    } catch {
+      // Ignore unrecoverable storage restrictions
+    }
   }
 }
 
@@ -371,7 +394,14 @@ function markDatabaseSeeded() {
   }
 }
 
-async function commitFirestoreDeleteChunks(colName: string, ids: string[]): Promise<void> {
+const DEFAULT_SINGLE_WRITE_TIMEOUT_MS = 4500;
+const DEFAULT_BATCH_WRITE_TIMEOUT_MS = 9500;
+
+async function commitFirestoreDeleteChunks(
+  colName: string,
+  ids: string[],
+  timeoutMs: number = DEFAULT_BATCH_WRITE_TIMEOUT_MS
+): Promise<void> {
   if (ids.length === 0) return;
   const chunks = chunkArray(ids);
   for (const chunk of chunks) {
@@ -380,10 +410,21 @@ async function commitFirestoreDeleteChunks(colName: string, ids: string[]): Prom
       for (const id of chunk) {
         batch.delete(doc(db, colName, id));
       }
-      await batch.commit();
+      await withTimeout(
+        batch.commit(),
+        timeoutMs,
+        `Hapus batch ${colName} melewati batas waktu.`
+      );
     } catch (batchErr) {
+      if (batchErr instanceof ConnectionTimeoutError || isPermanentFirestoreError(batchErr)) {
+        throw batchErr;
+      }
       for (const id of chunk) {
-        await deleteDoc(doc(db, colName, id));
+        await withTimeout(
+          deleteDoc(doc(db, colName, id)),
+          DEFAULT_SINGLE_WRITE_TIMEOUT_MS,
+          `Hapus ${colName}/${id} melewati batas waktu.`
+        );
       }
       if (chunk.length === 0) throw batchErr;
     }
@@ -392,7 +433,8 @@ async function commitFirestoreDeleteChunks(colName: string, ids: string[]): Prom
 
 async function commitFirestoreSetChunks<T extends Record<string, unknown>>(
   colName: string,
-  entries: Array<{ id: string; data: T }>
+  entries: Array<{ id: string; data: T }>,
+  timeoutMs: number = DEFAULT_BATCH_WRITE_TIMEOUT_MS
 ): Promise<void> {
   if (entries.length === 0) return;
 
@@ -415,19 +457,30 @@ async function commitFirestoreSetChunks<T extends Record<string, unknown>>(
       for (const entry of chunk) {
         batch.set(doc(db, colName, entry.id), entry.data);
       }
-      await batch.commit();
+      await withTimeout(
+        batch.commit(),
+        timeoutMs,
+        `Simpan batch ${colName} melewati batas waktu.`
+      );
     } catch (batchErr) {
-      if (isPermanentFirestoreError(batchErr)) {
+      if (batchErr instanceof ConnectionTimeoutError || isPermanentFirestoreError(batchErr)) {
         throw batchErr;
       }
       for (const entry of chunk) {
-        await setDoc(doc(db, colName, entry.id), entry.data);
+        await withTimeout(
+          setDoc(doc(db, colName, entry.id), entry.data),
+          DEFAULT_SINGLE_WRITE_TIMEOUT_MS,
+          `Simpan ${colName}/${entry.id} melewati batas waktu.`
+        );
       }
     }
   }
 }
 
-async function executeSingleMutation(op: PendingSyncMutation): Promise<void> {
+async function executeSingleMutation(
+  op: PendingSyncMutation,
+  timeoutMs?: number
+): Promise<void> {
   switch (op.type) {
     case 'set': {
       if (!op.docId || !op.data) return;
@@ -439,39 +492,37 @@ async function executeSingleMutation(op: PendingSyncMutation): Promise<void> {
           `DOC_TOO_LARGE: Ukuran data "${op.label || op.colName}" (${kb} KB) melebihi batas maksimal 950 KB per dokumen Firestore. Kompres atau kurangi ukuran gambar terlebih dahulu.`
         );
       }
-      await setDoc(doc(db, op.colName, op.docId), cleaned);
+      await withTimeout(
+        setDoc(doc(db, op.colName, op.docId), cleaned),
+        timeoutMs ?? DEFAULT_SINGLE_WRITE_TIMEOUT_MS,
+        `Pengiriman "${op.label || op.colName}" melewati batas waktu, masuk antrean sinkron otomatis.`
+      );
       return;
     }
     case 'delete':
       if (!op.docId) return;
-      await deleteDoc(doc(db, op.colName, op.docId));
+      await withTimeout(
+        deleteDoc(doc(db, op.colName, op.docId)),
+        timeoutMs ?? DEFAULT_SINGLE_WRITE_TIMEOUT_MS,
+        `Penghapusan "${op.label || op.colName}" melewati batas waktu, masuk antrean sinkron otomatis.`
+      );
       return;
     case 'set_batch':
       if (!op.entries || op.entries.length === 0) return;
-      await commitFirestoreSetChunks(op.colName, op.entries);
+      await commitFirestoreSetChunks(
+        op.colName,
+        op.entries,
+        Math.max(DEFAULT_BATCH_WRITE_TIMEOUT_MS, timeoutMs ?? 0)
+      );
       return;
     case 'delete_batch':
       if (!op.docIds || op.docIds.length === 0) return;
-      await commitFirestoreDeleteChunks(op.colName, op.docIds);
+      await commitFirestoreDeleteChunks(
+        op.colName,
+        op.docIds,
+        Math.max(DEFAULT_BATCH_WRITE_TIMEOUT_MS, timeoutMs ?? 0)
+      );
       return;
-  }
-}
-
-async function waitForCloudAck(timeoutMs: number = 3500): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
-  let timerId: ReturnType<typeof setTimeout> | null = null;
-  try {
-    await Promise.race([
-      waitForPendingWrites(db),
-      new Promise((_, reject) => {
-        timerId = setTimeout(() => reject(new Error('SYNC_ACK_TIMEOUT')), timeoutMs);
-      }),
-    ]);
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (timerId !== null) clearTimeout(timerId);
   }
 }
 
@@ -544,6 +595,67 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
   const pulseBootSyncedRef = useRef(false);
   const autoRetryTimerRef = useRef<number | null>(null);
   const manualReconnectFnRef = useRef<(() => void) | null>(null);
+  const backgroundFlushTimerRef = useRef<number | null>(null);
+  const queueRetryAttemptRef = useRef<number>(0);
+  const examChunksCacheRef = useRef<Map<string, Question[]>>(new Map());
+  const examsSnapSeqRef = useRef<number>(0);
+
+  const hydrateExamsFromRawDocs = useCallback(
+    async (rawDocs: Array<Record<string, unknown>>, fallbackList?: ExamSchedule[]): Promise<ExamSchedule[]> => {
+      const missingChunkIds = new Set<string>();
+      for (const raw of rawDocs) {
+        const inlineQs = Array.isArray(raw.questionsSnapshot) ? raw.questionsSnapshot : [];
+        const chunkIds = Array.isArray(raw.snapshotChunkIds)
+          ? raw.snapshotChunkIds.map((id) => String(id)).filter(Boolean)
+          : [];
+        if (inlineQs.length === 0 && chunkIds.length > 0) {
+          for (const cid of chunkIds) {
+            if (!examChunksCacheRef.current.has(cid)) {
+              missingChunkIds.add(cid);
+            }
+          }
+        }
+      }
+
+      if (missingChunkIds.size > 0 && (typeof navigator === 'undefined' || navigator.onLine)) {
+        await runWithConcurrencyLimit(Array.from(missingChunkIds), 4, async (cid) => {
+          try {
+            const snap = await withTimeout(
+              getDoc(doc(db, EXAM_CHUNK_COLLECTION, cid)),
+              4500,
+              'Timeout muat potongan soal ujian.'
+            );
+            if (snap.exists()) {
+              const data = snap.data() as { questions?: Question[] };
+              if (Array.isArray(data.questions)) {
+                examChunksCacheRef.current.set(cid, data.questions);
+              }
+            }
+          } catch {
+            // Keep fallback questions if chunk fetch temporarily fails
+          }
+        });
+      }
+
+      const fallbackMap = new Map<string, Question[]>();
+      if (fallbackList) {
+        for (const ex of fallbackList) {
+          if (Array.isArray(ex.questionsSnapshot) && ex.questionsSnapshot.length > 0) {
+            fallbackMap.set(ex.id, ex.questionsSnapshot);
+          }
+        }
+      }
+
+      return rawDocs.map((raw) =>
+        reassembleExamScheduleFromChunks(
+          raw,
+          examChunksCacheRef.current,
+          fallbackMap.get(String(raw.id || ''))
+        )
+      );
+    },
+    []
+  );
 
   const refreshPendingSnapshotFlag = useCallback(() => {
     const anyPending = Object.values(pendingColWritesRef.current).some(Boolean);
@@ -608,7 +720,9 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
         }
       });
 
-      if (typeof navigator === 'undefined' || navigator.onLine) {
+      // Skip remote sync_logs writes for high-concurrency student submissions so >100 simultaneous
+      // students do not double Firestore/IndexedDB write traffic; Guru & Admin keep full cloud audit logs.
+      if (actor.role !== 'siswa' && (typeof navigator === 'undefined' || navigator.onLine)) {
         void setDoc(
           doc(db, 'sync_logs', entry.id),
           removeUndefinedFields(entry as unknown as Record<string, unknown>)
@@ -616,7 +730,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
 
         // Only structural guru/admin/system updates publish to the global cbt_sync_pulse doc
         // so >100 concurrent student exam submissions do not contend on a single Firestore doc.
-        if (params.publishPulse && params.status === 'Berhasil' && actor.role !== 'siswa') {
+        if (params.publishPulse && params.status === 'Berhasil') {
           const monotonicVersion = resolveMonotonicPulseVersion(
             APP_VERSION,
             remotePulseVersionRef.current
@@ -718,6 +832,19 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
     setQueuedMutationsCount(nextQueue.length);
   }, []);
 
+  const flushPendingQueueRef = useRef<(() => Promise<void>) | null>(null);
+
+  const scheduleBackgroundQueueFlush = useCallback((delayMs: number) => {
+    if (typeof window === 'undefined') return;
+    if (backgroundFlushTimerRef.current !== null) {
+      window.clearTimeout(backgroundFlushTimerRef.current);
+    }
+    backgroundFlushTimerRef.current = window.setTimeout(() => {
+      backgroundFlushTimerRef.current = null;
+      void flushPendingQueueRef.current?.();
+    }, Math.max(250, delayMs));
+  }, []);
+
   const flushPendingQueue = useCallback(async () => {
     if (flushingQueueRef.current) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -725,6 +852,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
       return;
     }
     if (pendingQueueRef.current.length === 0) {
+      queueRetryAttemptRef.current = 0;
       return;
     }
 
@@ -733,33 +861,45 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
     setSyncError(null);
     const flushedLabels: string[] = [];
     const flushedCols = new Set<string>();
+    let lastTransientError: string | null = null;
 
     try {
-      while (pendingQueueRef.current.length > 0) {
-        const nextOp = pendingQueueRef.current[0];
+      const snapshotOps = [...pendingQueueRef.current];
+      await runWithConcurrencyLimit(snapshotOps, 4, async (nextOp) => {
         try {
-          await executeSingleMutation(nextOp);
+          await executeSingleMutation(nextOp, 5500);
+          flushedLabels.push(nextOp.label);
+          flushedCols.add(nextOp.colName);
+          pendingQueueRef.current = removePendingMutationByOpId(
+            pendingQueueRef.current,
+            nextOp.opId
+          );
+          savePendingQueue(pendingQueueRef.current);
+          setQueuedMutationsCount(pendingQueueRef.current.length);
         } catch (opErr) {
           if (isPermanentFirestoreError(opErr)) {
             // Drop permanently invalid/oversized queued mutations so healthy future saves never stall
-            pendingQueueRef.current = pendingQueueRef.current.slice(1);
+            pendingQueueRef.current = removePendingMutationByOpId(
+              pendingQueueRef.current,
+              nextOp.opId
+            );
             savePendingQueue(pendingQueueRef.current);
             setQueuedMutationsCount(pendingQueueRef.current.length);
-            continue;
+          } else {
+            lastTransientError =
+              opErr instanceof Error ? opErr.message : 'Koneksi pusat sedang sibuk';
           }
-          throw opErr;
         }
-        flushedLabels.push(nextOp.label);
-        flushedCols.add(nextOp.colName);
-        pendingQueueRef.current = pendingQueueRef.current.slice(1);
-        savePendingQueue(pendingQueueRef.current);
-        setQueuedMutationsCount(pendingQueueRef.current.length);
-      }
+      });
 
-      const acked = await waitForCloudAck(4000);
-      const nowIso = new Date().toISOString();
-      if (acked) {
-        const summary = 'Antrean perubahan berhasil disinkronkan ke pusat';
+      const remaining = pendingQueueRef.current.length;
+      if (remaining === 0) {
+        queueRetryAttemptRef.current = 0;
+        const nowIso = new Date().toISOString();
+        const summary =
+          flushedLabels.length > 0
+            ? 'Antrean perubahan berhasil disinkronkan ke pusat'
+            : 'Database pusat tersinkronisasi';
         setCloudConnected(true);
         setLastSyncedAt(nowIso);
         setLastSyncSummary(summary);
@@ -769,40 +909,43 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           lastSyncSummary: summary,
           syncError: null,
         });
-        recordSyncLog({
-          status: 'Berhasil',
-          summary,
-          details: flushedLabels.length
-            ? `Antrean terkirim (${flushedLabels.length} operasi): ${flushedLabels.slice(0, 4).join(', ')}`
-            : 'Seluruh antrean offline berhasil dikirim',
-          collection: Array.from(flushedCols).join(',') || 'system',
-          publishPulse: true,
-        });
+        if (flushedLabels.length > 0) {
+          recordSyncLog({
+            status: 'Berhasil',
+            summary,
+            details: `Antrean terkirim (${flushedLabels.length} operasi): ${flushedLabels.slice(0, 4).join(', ')}`,
+            collection: Array.from(flushedCols).join(',') || 'system',
+            publishPulse: true,
+          });
+        }
+      } else {
+        queueRetryAttemptRef.current += 1;
+        const retryDelay = computeJitteredRetryDelayMs(queueRetryAttemptRef.current);
+        scheduleBackgroundQueueFlush(retryDelay);
+        if (flushedLabels.length > 0) {
+          setLastSyncedAt(new Date().toISOString());
+          setLastSyncSummary(
+            `${flushedLabels.length} terkirim · ${remaining} menunggu giliran sinkron otomatis`
+          );
+        }
+        if (lastTransientError && queueRetryAttemptRef.current >= 4) {
+          setSyncError(lastTransientError);
+        }
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyinkronkan ke database pusat';
-      setSyncError(msg);
-      recordSyncLog({
-        status: 'Gagal',
-        summary: 'Gagal mengirim antrean sinkronisasi',
-        details: flushedLabels.length
-          ? `Sebagian terkirim (${flushedLabels.length}), sisa ${pendingQueueRef.current.length} antrean`
-          : `${pendingQueueRef.current.length} operasi masih menunggu ulang`,
-        collection: Array.from(flushedCols).join(',') || 'system',
-        errorMessage: msg,
-      });
     } finally {
       flushingQueueRef.current = false;
       setActiveWritesCount((c) => Math.max(0, c - 1));
     }
-  }, [broadcastSyncMeta, recordSyncLog]);
+  }, [broadcastSyncMeta, recordSyncLog, scheduleBackgroundQueueFlush]);
+
+  flushPendingQueueRef.current = flushPendingQueue;
 
   const runSyncedMutations = useCallback(
     async (
       label: string,
       ops: PendingSyncMutation[],
-      ackTimeoutMs: number = 3500
-    ): Promise<{ syncedToCloud: boolean; queued: boolean; errorMessage?: string }> => {
+      writeTimeoutMs: number = DEFAULT_SINGLE_WRITE_TIMEOUT_MS
+    ): Promise<SyncMutationOutcome> => {
       if (ops.length === 0) return { syncedToCloud: true, queued: false };
       const logId = `slog_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const cols = Array.from(new Set(ops.map((o) => o.colName))).join(',');
@@ -829,17 +972,14 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
       let completedIdx = 0;
       try {
         for (; completedIdx < ops.length; completedIdx++) {
-          await executeSingleMutation(ops[completedIdx]);
+          await executeSingleMutation(ops[completedIdx], writeTimeoutMs);
         }
 
-        const acked = await waitForCloudAck(ackTimeoutMs);
         const nowIso = new Date().toISOString();
         setLastSyncedAt(nowIso);
         setLastSyncSummary(label);
         setSyncError(null);
-        if (acked) {
-          setCloudConnected(true);
-        }
+        setCloudConnected(true);
         broadcastSyncMeta({
           lastSyncedAt: nowIso,
           lastSyncSummary: label,
@@ -847,19 +987,20 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
         });
         recordSyncLog({
           id: logId,
-          status: acked ? 'Berhasil' : 'Menunggu',
+          status: 'Berhasil',
           summary: label,
           details,
           collection: cols,
-          publishPulse: acked,
+          publishPulse: true,
         });
-        return { syncedToCloud: acked, queued: false };
+        return { syncedToCloud: true, queued: false };
       } catch (err) {
         const permanent = isPermanentFirestoreError(err);
         if (!permanent) {
           for (let i = completedIdx; i < ops.length; i++) {
             enqueueAndSaveMutation(ops[i]);
           }
+          scheduleBackgroundQueueFlush(computeJitteredRetryDelayMs(0, 900, 2600));
         }
         const rawMsg = err instanceof Error ? err.message : String(err || '');
         if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -874,7 +1015,20 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           });
           return { syncedToCloud: false, queued: true };
         }
-        const msg = rawMsg || 'Koneksi ke database pusat terganggu, mencoba ulang otomatis';
+        if (!permanent) {
+          // Transient timeout / >100-user burst congestion: queued safely for automatic jittered retry
+          setLastSyncSummary(`${label} (antrean sinkron otomatis)`);
+          setSyncError(null);
+          recordSyncLog({
+            id: logId,
+            status: 'Menunggu',
+            summary: label,
+            details: `${details} · Dialihkan ke antrean cepat latar belakang`,
+            collection: cols,
+          });
+          return { syncedToCloud: false, queued: true };
+        }
+        const msg = rawMsg || 'Data ditolak server pusat';
         setSyncError(msg);
         recordSyncLog({
           id: logId,
@@ -884,12 +1038,12 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           collection: cols,
           errorMessage: msg,
         });
-        return { syncedToCloud: false, queued: !permanent, errorMessage: msg };
+        return { syncedToCloud: false, queued: false, errorMessage: msg };
       } finally {
         setActiveWritesCount((c) => Math.max(0, c - 1));
       }
     },
-    [broadcastSyncMeta, enqueueAndSaveMutation, recordSyncLog]
+    [broadcastSyncMeta, enqueueAndSaveMutation, recordSyncLog, scheduleBackgroundQueueFlush]
   );
 
   const forceSyncNow = useCallback(async () => {
@@ -998,11 +1152,10 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
         : null;
 
       const nextExams = !examSnap.empty
-        ? (filterServerCol('exams', examSnap.docs).map((d) => ({
-            ...d,
-            kelasTarget: Array.isArray(d.kelasTarget) ? d.kelasTarget : ['Semua Kelas'],
-            questionsSnapshot: Array.isArray(d.questionsSnapshot) ? d.questionsSnapshot : [],
-          })) as unknown as ExamSchedule[])
+        ? await hydrateExamsFromRawDocs(
+            filterServerCol('exams', examSnap.docs),
+            stateRef.current.exams
+          )
         : null;
 
       const rawAdmins = adminSnap.docs.map((d) => ({
@@ -1063,7 +1216,6 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
         }
       });
 
-      await waitForCloudAck(4000);
       const nowIso = new Date().toISOString();
       const summary = 'Sinkronisasi manual & tarik data pusat selesai';
       setCloudConnected(true);
@@ -1097,7 +1249,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
     } finally {
       setActiveWritesCount((c) => Math.max(0, c - 1));
     }
-  }, [broadcastSyncMeta, flushPendingQueue, recordSyncLog]);
+  }, [broadcastSyncMeta, flushPendingQueue, hydrateExamsFromRawDocs, recordSyncLog]);
 
   // Core lightweight listeners, cold-start server bootstrap with timeout/auto-retry, & credential initialization
   useEffect(() => {
@@ -1238,10 +1390,14 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
             DEFAULT_CONNECTION_TIMEOUT_MS,
             'Inisialisasi database awal melewati batas waktu.'
           );
-          await setDoc(metaRef, {
-            seeded: true,
-            seededAt: new Date().toISOString(),
-          });
+          await withTimeout(
+            setDoc(metaRef, {
+              seeded: true,
+              seededAt: new Date().toISOString(),
+            }),
+            DEFAULT_CONNECTION_TIMEOUT_MS,
+            'Simpan penanda database awal melewati batas waktu.'
+          );
         }
 
         cloudBootstrapDoneRef.current = true;
@@ -1278,7 +1434,14 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           ? (filterSnap('teachers', teachSnap.docs) as unknown as TeacherAccount[])
           : null;
         const nextExams = !examSnap.empty
-          ? (filterSnap('exams', examSnap.docs) as unknown as ExamSchedule[])
+          ? await hydrateExamsFromRawDocs(
+              filterOutPendingDeletes(
+                examSnap.docs.map((d) => ({ ...(d.data() as Record<string, unknown>), id: d.id })),
+                pendingDeletedIdsRef.current,
+                (d) => `exams:${String((d as Record<string, unknown>).id)}`
+              ),
+              stateRef.current.exams
+            )
           : null;
 
         const rawAdmins = adminSnap.docs.map((d) => ({
@@ -1551,7 +1714,11 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
                     doc(db, 'admins', PRIMARY_ADMIN_ID),
                     removeUndefinedFields(primaryAdmin)
                   );
-                  await batch.commit();
+                  await withTimeout(
+                    batch.commit(),
+                    DEFAULT_CONNECTION_TIMEOUT_MS,
+                    'Migrasi admin melewati batas waktu.'
+                  );
                 } catch {
                   // Offline / fallback handled locally below
                 }
@@ -1585,6 +1752,14 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
               pendingDeletedIdsRef.current,
               (d) => `${colName}:${String((d as Record<string, unknown>)[idField])}`
             );
+
+            if (colName === 'exams') {
+              const snapSeq = ++examsSnapSeqRef.current;
+              const hydratedExams = await hydrateExamsFromRawDocs(rawDocs, stateRef.current.exams);
+              if (!active || snapSeq !== examsSnapSeqRef.current) return;
+              setState((prev) => ({ ...prev, exams: hydratedExams }));
+              return;
+            }
 
             const normalizedDocs = rawDocs.map((d) => {
               if (colName === 'subjects') {
@@ -1620,13 +1795,6 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
                   passwordHash: String(d.passwordHash || d.passHash || ''),
                   aktif: d.aktif !== false,
                   createdAt: String(d.createdAt || new Date().toISOString()),
-                };
-              }
-              if (colName === 'exams') {
-                return {
-                  ...d,
-                  kelasTarget: Array.isArray(d.kelasTarget) ? d.kelasTarget : ['Semua Kelas'],
-                  questionsSnapshot: Array.isArray(d.questionsSnapshot) ? d.questionsSnapshot : [],
                 };
               }
               return d;
@@ -1803,6 +1971,10 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
     return () => {
       active = false;
       clearAutoRetryTimer();
+      if (backgroundFlushTimerRef.current !== null) {
+        window.clearTimeout(backgroundFlushTimerRef.current);
+        backgroundFlushTimerRef.current = null;
+      }
       manualReconnectFnRef.current = null;
       window.clearInterval(retryIntervalId);
       unsubs.forEach((u) => u());
@@ -1819,7 +1991,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
       document.removeEventListener('visibilitychange', onFocusOrVisible);
       window.removeEventListener('beforeunload', onBeforeUnload);
     };
-  }, [flushPendingQueue, refreshPendingSnapshotFlag, scheduleSaveLocalState]);
+  }, [flushPendingQueue, hydrateExamsFromRawDocs, refreshPendingSnapshotFlag, scheduleSaveLocalState]);
 
   // Heavy collections (questions bank, all results, all live webcam streams) ONLY subscribe for Guru & Admin
   useEffect(() => {
@@ -1934,8 +2106,32 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
     return () => {
       active = false;
       unsubs.forEach((u) => u());
+      // Clear heavy-collection pending write flags on role change so UI never stays stuck on "Menyinkronkan..."
+      pendingColWritesRef.current.questions = false;
+      pendingColWritesRef.current.results = false;
+      refreshPendingSnapshotFlag();
     };
   }, [activeRole, refreshPendingSnapshotFlag]);
+
+  // Watchdog: clear stale IndexedDB hasPendingWrites metadata flags if no writes/queue are actually active
+  useEffect(() => {
+    if (
+      !shouldReconcileStaleSnapshotPending({
+        hasSnapshotPendingWrites,
+        activeWritesCount,
+        queuedMutationsCount,
+      })
+    ) {
+      return;
+    }
+    const timerId = window.setTimeout(() => {
+      for (const key of Object.keys(pendingColWritesRef.current)) {
+        pendingColWritesRef.current[key] = false;
+      }
+      setHasSnapshotPendingWrites(false);
+    }, 5000);
+    return () => window.clearTimeout(timerId);
+  }, [hasSnapshotPendingWrites, activeWritesCount, queuedMutationsCount]);
 
   // --- SUBJECTS CRUD ---
   const addSubject = useCallback(
@@ -2530,7 +2726,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
     [markPendingDeletes, runSyncedMutations, updateAndBroadcast]
   );
 
-  // --- EXAM SCHEDULES CRUD (Snapshot-Safe + Real-Time Sync) ---
+  // --- EXAM SCHEDULES CRUD (Snapshot-Safe + Chunk-Overflow Safe + Real-Time Sync) ---
   const saveExamSchedule = useCallback(
     async (exam: ExamSchedule) => {
       const prevExam = stateRef.current.exams.find((e) => e.id === exam.id);
@@ -2547,17 +2743,39 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
       const label = exists
         ? `Jadwal "${exam.judulUjian}" diperbarui`
         : `Jadwal "${exam.judulUjian}" diterbitkan`;
-      const syncResult = await runSyncedMutations(label, [
-        {
-          opId: `op_${Date.now()}_exam_save`,
-          type: 'set',
-          colName: 'exams',
-          docId: exam.id,
-          data: exam as unknown as Record<string, unknown>,
-          label,
+
+      const prepared = prepareExamScheduleForFirestore(exam);
+      if (prepared.isChunked) {
+        for (const chunk of prepared.chunkEntries) {
+          const questions = (chunk.data as { questions?: Question[] }).questions;
+          if (Array.isArray(questions)) {
+            examChunksCacheRef.current.set(chunk.id, questions);
+          }
+        }
+      }
+
+      const ops: PendingSyncMutation[] = [];
+      if (prepared.isChunked && prepared.chunkEntries.length > 0) {
+        ops.push({
+          opId: `op_${Date.now()}_exam_chunks`,
+          type: 'set_batch',
+          colName: EXAM_CHUNK_COLLECTION,
+          entries: prepared.chunkEntries,
+          label: `Potongan soal ${exam.judulUjian}`,
           createdAt: Date.now(),
-        },
-      ]);
+        });
+      }
+      ops.push({
+        opId: `op_${Date.now()}_exam_save`,
+        type: 'set',
+        colName: 'exams',
+        docId: exam.id,
+        data: prepared.examDoc,
+        label,
+        createdAt: Date.now(),
+      });
+
+      const syncResult = await runSyncedMutations(label, ops, prepared.isChunked ? 8500 : 5000);
       if (!syncResult.syncedToCloud && !syncResult.queued && syncResult.errorMessage) {
         updateAndBroadcast((prev) => ({
           ...prev,
@@ -2587,17 +2805,36 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
       const label = updated.aktif
         ? `Ujian "${updated.judulUjian}" diaktifkan`
         : `Ujian "${updated.judulUjian}" dihentikan/ditutup`;
-      await runSyncedMutations(label, [
-        {
-          opId: `op_${Date.now()}_exam_toggle`,
-          type: 'set',
-          colName: 'exams',
-          docId: id,
-          data: updated as unknown as Record<string, unknown>,
-          label,
+
+      const prepared = prepareExamScheduleForFirestore(updated);
+      const ops: PendingSyncMutation[] = [];
+      if (prepared.isChunked && prepared.chunkEntries.length > 0) {
+        for (const chunk of prepared.chunkEntries) {
+          const questions = (chunk.data as { questions?: Question[] }).questions;
+          if (Array.isArray(questions)) {
+            examChunksCacheRef.current.set(chunk.id, questions);
+          }
+        }
+        ops.push({
+          opId: `op_${Date.now()}_exam_t_chunks`,
+          type: 'set_batch',
+          colName: EXAM_CHUNK_COLLECTION,
+          entries: prepared.chunkEntries,
+          label: `Sinkron paket soal ${updated.judulUjian}`,
           createdAt: Date.now(),
-        },
-      ]);
+        });
+      }
+      ops.push({
+        opId: `op_${Date.now()}_exam_toggle`,
+        type: 'set',
+        colName: 'exams',
+        docId: id,
+        data: prepared.examDoc,
+        label,
+        createdAt: Date.now(),
+      });
+
+      await runSyncedMutations(label, ops);
     },
     [runSyncedMutations, updateAndBroadcast]
   );
@@ -2605,12 +2842,16 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
   const deleteExamSchedule = useCallback(
     async (id: string) => {
       const target = stateRef.current.exams.find((e) => e.id === id);
+      const chunkIds = Array.isArray(target?.snapshotChunkIds) ? target.snapshotChunkIds : [];
       markPendingDeletes('exams', [id]);
+      for (const cid of chunkIds) {
+        examChunksCacheRef.current.delete(cid);
+      }
       updateAndBroadcast((prev) => ({
         ...prev,
         exams: prev.exams.filter((e) => e.id !== id),
       }));
-      await runSyncedMutations(`Jadwal "${target?.judulUjian || id}" dihapus`, [
+      const ops: PendingSyncMutation[] = [
         {
           opId: `op_${Date.now()}_exam_del`,
           type: 'delete',
@@ -2619,15 +2860,26 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           label: 'Hapus jadwal ujian',
           createdAt: Date.now(),
         },
-      ]);
+      ];
+      if (chunkIds.length > 0) {
+        ops.push({
+          opId: `op_${Date.now()}_exam_del_chunks`,
+          type: 'delete_batch',
+          colName: EXAM_CHUNK_COLLECTION,
+          docIds: chunkIds,
+          label: 'Bersihkan potongan soal ujian',
+          createdAt: Date.now(),
+        });
+      }
+      await runSyncedMutations(`Jadwal "${target?.judulUjian || id}" dihapus`, ops);
     },
     [markPendingDeletes, runSyncedMutations, updateAndBroadcast]
   );
 
-  // --- UNIFIED EXAM RESULT SUBMISSION ---
+  // --- UNIFIED EXAM RESULT SUBMISSION (Idempotent, Non-Hanging Fast-Queue under >100 Concurrent Users) ---
   const submitExamResult = useCallback(
-    async (result: ExamResult): Promise<void> => {
-      const clean = removeUndefinedFields(result);
+    async (result: ExamResult): Promise<SyncMutationOutcome> => {
+      const clean = prepareExamResultForSync(result);
       updateAndBroadcast((prev) => {
         const exists = prev.results.some((r) => r.id === clean.id);
         return {
@@ -2637,17 +2889,25 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
             : [clean, ...prev.results],
         };
       });
-      await runSyncedMutations(`Jawaban ${clean.namaSiswa} tersimpan`, [
-        {
-          opId: `op_${Date.now()}_res_submit`,
-          type: 'set',
-          colName: 'results',
-          docId: clean.id,
-          data: clean as unknown as Record<string, unknown>,
-          label: `Submit hasil ${clean.namaSiswa}`,
-          createdAt: Date.now(),
-        },
-      ]);
+      const outcome = await runSyncedMutations(
+        `Jawaban ${clean.namaSiswa} tersimpan`,
+        [
+          {
+            opId: `op_${Date.now()}_res_submit_${clean.id}`,
+            type: 'set',
+            colName: 'results',
+            docId: clean.id,
+            data: clean as unknown as Record<string, unknown>,
+            label: `Submit hasil ${clean.namaSiswa}`,
+            createdAt: Date.now(),
+          },
+        ],
+        3000
+      );
+      if (!outcome.syncedToCloud && !outcome.queued && outcome.errorMessage) {
+        throw new Error(outcome.errorMessage);
+      }
+      return outcome;
     },
     [runSyncedMutations, updateAndBroadcast]
   );
@@ -2712,7 +2972,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
     [markPendingDeletes, runSyncedMutations, updateAndBroadcast]
   );
 
-  // --- LIVE PROCTORING STREAMS (Ephemeral: skip localStorage/BroadcastChannel serialization) ---
+  // --- LIVE PROCTORING STREAMS (Ephemeral: strictly timeout-bounded, never blocks exam start/submit) ---
   const upsertLiveStream = useCallback(async (session: LiveStreamSession) => {
     const clean = removeUndefinedFields(session);
     setState((prev) => {
@@ -2724,9 +2984,11 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           : [clean, ...prev.liveStreams],
       };
     });
-    await setDoc(doc(db, 'live_streams', clean.sessionId), clean, { merge: true }).catch(
-      () => {}
-    );
+    await withTimeout(
+      setDoc(doc(db, 'live_streams', clean.sessionId), clean, { merge: true }),
+      2500,
+      'Live stream heartbeat timeout'
+    ).catch(() => {});
   }, []);
 
   const sendProctorWarning = useCallback(async (sessionId: string, message: string) => {
@@ -2739,10 +3001,14 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           : s
       ),
     }));
-    await setDoc(
-      doc(db, 'live_streams', sessionId),
-      { proctorWarningMessage: message, proctorAlarmTriggerAt: timestamp },
-      { merge: true }
+    await withTimeout(
+      setDoc(
+        doc(db, 'live_streams', sessionId),
+        { proctorWarningMessage: message, proctorAlarmTriggerAt: timestamp },
+        { merge: true }
+      ),
+      2500,
+      'Send proctor warning timeout'
     ).catch(() => {});
   }, []);
 
@@ -2753,7 +3019,11 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
         ...prev,
         liveStreams: prev.liveStreams.filter((s) => s.sessionId !== sessionId),
       }));
-      await deleteDoc(doc(db, 'live_streams', sessionId)).catch(() => {});
+      await withTimeout(
+        deleteDoc(doc(db, 'live_streams', sessionId)),
+        2000,
+        'Delete live stream timeout'
+      ).catch(() => {});
     },
     [markPendingDeletes]
   );

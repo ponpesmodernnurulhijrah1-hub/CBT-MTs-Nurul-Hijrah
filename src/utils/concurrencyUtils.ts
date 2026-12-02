@@ -280,3 +280,40 @@ export class AsyncSemaphore {
     return this.queue.length;
   }
 }
+
+/**
+ * Computes exponential backoff with random jitter so >100 concurrent clients
+ * do not collide in lockstep retry waves after a transient burst or network drop.
+ */
+export function computeJitteredRetryDelayMs(
+  attempt: number,
+  baseMs: number = 1500,
+  maxMs: number = 20_000,
+  rng: () => number = Math.random
+): number {
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  const safeBase = Math.max(200, baseMs);
+  const safeMax = Math.max(safeBase, maxMs);
+  const exp = Math.min(safeMax, safeBase * Math.pow(2, safeAttempt));
+  const jitterWindow = Math.min(2500, Math.round(exp * 0.45));
+  const rawRng = rng();
+  const clampedRng = Number.isFinite(rawRng) ? Math.max(0, Math.min(1, rawRng)) : 0.5;
+  return Math.min(safeMax, Math.round(exp + clampedRng * jitterWindow));
+}
+
+/**
+ * Determines whether Firestore snapshot `hasPendingWrites` is a stale cache artifact
+ * (no active in-flight writes and no queued mutations) that should be cleared by watchdog.
+ */
+export function shouldReconcileStaleSnapshotPending(params: {
+  hasSnapshotPendingWrites: boolean;
+  activeWritesCount: number;
+  queuedMutationsCount: number;
+}): boolean {
+  return (
+    params.hasSnapshotPendingWrites &&
+    params.activeWritesCount <= 0 &&
+    params.queuedMutationsCount <= 0
+  );
+}
+

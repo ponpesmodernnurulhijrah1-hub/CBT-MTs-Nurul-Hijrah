@@ -31,6 +31,7 @@ import type {
   ExamSubmissionStatus,
   LiveStreamSession,
   Question,
+  SyncMutationOutcome,
   ViolationLogEntry,
 } from '../types/cbt';
 import {
@@ -60,14 +61,16 @@ import {
 import { useStudentWebRTCPublisher } from '../hooks/useWebRTCProctor';
 import { useActiveMotionFlag, useLiquidMorphPill, useQuestionSlideDirection } from '../hooks/useLiquidMotion';
 import { evaluateProctorHeartbeatDecision, shuffleFisherYates } from '../utils/concurrencyUtils';
+import { withTimeout } from '../utils/connectionUtils';
 import type { ProctorAlertKind } from '../utils/virtualPetUtils';
 
 interface StudentPortalProps {
   classes: ClassItem[];
   exams: ExamSchedule[];
   cloudConnected: boolean;
+  queuedMutationsCount?: number;
   onExamActiveChange: (active: boolean) => void;
-  onSubmitExamResult: (result: ExamResult) => Promise<void>;
+  onSubmitExamResult: (result: ExamResult) => Promise<SyncMutationOutcome | void>;
   onUpsertLiveStream: (session: LiveStreamSession) => Promise<void>;
   onDeleteLiveStream: (sessionId: string) => Promise<void>;
   onOpenQRInstall: () => void;
@@ -87,6 +90,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   classes,
   exams,
   cloudConnected,
+  queuedMutationsCount = 0,
   onExamActiveChange,
   onSubmitExamResult,
   onUpsertLiveStream,
@@ -122,6 +126,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   const [remainingSeconds, setRemainingSeconds] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submittedSummary, setSubmittedSummary] = useState<ExamResult | null>(null);
+  const [submittedSyncState, setSubmittedSyncState] = useState<'synced' | 'queued'>('synced');
   const [showConfirmSubmit, setShowConfirmSubmit] = useState(false);
 
   // Proctoring & Hardware state
@@ -149,6 +154,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   const snapshotCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const submittedRef = useRef(false);
+  const pendingResultIdRef = useRef<string | null>(null);
   const tabViolationsRef = useRef(0);
   const faceWarningsRef = useRef(0);
   const faceStatusRef = useRef('Wajah Terdeteksi');
@@ -202,6 +208,13 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       registerAlarmAudioElement(null);
     };
   }, []);
+
+  // Automatically reflect background queue flush completion on receipt screen
+  useEffect(() => {
+    if (stage === 'submitted' && submittedSyncState === 'queued' && cloudConnected && queuedMutationsCount === 0) {
+      setSubmittedSyncState('synced');
+    }
+  }, [stage, submittedSyncState, cloudConnected, queuedMutationsCount]);
 
   // Sync default class & exam options dynamically when Admin/Teacher updates
   useEffect(() => {
@@ -348,7 +361,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       }
       setLocalStream(null);
       if (sid) {
-        await onDeleteLiveStream(sid).catch(() => {});
+        await withTimeout(onDeleteLiveStream(sid), 1200, 'Timeout hapus sesi proctor').catch(() => {});
       }
       if (document.fullscreenElement) {
         document.exitFullscreen().catch(() => {});
@@ -395,6 +408,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           : violationHistoryRef.current;
 
       const payload = buildExamResultPayload({
+        id: pendingResultIdRef.current ?? undefined,
         exam: examWithOrderedQuestions,
         namaSiswa,
         noPeserta: noPeserta.trim() || undefined,
@@ -409,8 +423,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       });
 
       try {
-        // CRITICAL: await database save 100% BEFORE stopping camera/mic or leaving screen!
-        await onSubmitExamResult(payload);
+        // Persist safely (direct to cloud when responsive, or atomically queued for auto-sync under heavy burst)
+        const syncOutcome = await onSubmitExamResult(payload);
+        const isQueued = Boolean(syncOutcome && syncOutcome.queued && !syncOutcome.syncedToCloud);
+        setSubmittedSyncState(isQueued ? 'queued' : 'synced');
+
         archiveStudentViolationsForResult({
           resultId: payload.id,
           examId: activeExam.id,
@@ -935,8 +952,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
 
     setStartingExam(true);
     stopPreviewHardware();
-    // Unlock audio immediately inside click gesture so emergency alarm works automatically
-    await unlockAlarmAudio();
+    // Unlock audio immediately inside click gesture (non-blocking timeout guard)
+    await withTimeout(unlockAlarmAudio(), 700, 'Timeout unlock audio').catch(() => false);
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -949,6 +966,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
 
       const newSessionId = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       setSessionId(newSessionId);
+      pendingResultIdRef.current = `res_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
       // Prepare question order using unbiased Fisher-Yates shuffle
       const qs = targetExam.acakSoal
@@ -984,22 +1002,26 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       examDeadlineMsRef.current = Date.now() + initialDurationSeconds * 1000;
       setRemainingSeconds(initialDurationSeconds);
 
-      // Publish initial live_streams entry immediately
-      await onUpsertLiveStream({
-        sessionId: newSessionId,
-        namaSiswa: namaSiswa.trim(),
-        noPeserta: noPeserta.trim() || undefined,
-        kelas,
-        mataPelajaran: targetExam.mataPelajaran,
-        judulUjian: targetExam.judulUjian,
-        examId: targetExam.id,
-        status: 'aktif',
-        audioLevel: 0,
-        pelanggaranTab: 0,
-        peringatanWajah: 0,
-        lastFaceStatus: 'Wajah Terdeteksi',
-        updatedAt: Date.now(),
-      });
+      // Publish initial live_streams entry with bounded timeout so exam start never hangs under high concurrency
+      await withTimeout(
+        onUpsertLiveStream({
+          sessionId: newSessionId,
+          namaSiswa: namaSiswa.trim(),
+          noPeserta: noPeserta.trim() || undefined,
+          kelas,
+          mataPelajaran: targetExam.mataPelajaran,
+          judulUjian: targetExam.judulUjian,
+          examId: targetExam.id,
+          status: 'aktif',
+          audioLevel: 0,
+          pelanggaranTab: 0,
+          peringatanWajah: 0,
+          lastFaceStatus: 'Wajah Terdeteksi',
+          updatedAt: Date.now(),
+        }),
+        1800,
+        'Timeout mulai proctoring'
+      ).catch(() => {});
 
       setStage('exam');
       onExamActiveChange(true);
@@ -1592,6 +1614,19 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                   </span>
                 </div>
               )}
+              <div className="flex justify-between">
+                <span className="text-slate-600">Status Sinkronisasi</span>
+                <span
+                  data-testid="student-sync-receipt-status"
+                  className={`font-bold ${
+                    submittedSyncState === 'synced' ? 'text-emerald-800' : 'text-amber-800'
+                  }`}
+                >
+                  {submittedSyncState === 'synced'
+                    ? 'Tersinkron ke Pusat'
+                    : 'Tersimpan Lokal · Menyinkronkan Otomatis...'}
+                </span>
+              </div>
               <div className="flex justify-between border-t border-white/50 pt-2.5">
                 <span className="text-slate-600">Skor Objektif Sementara</span>
                 <span className="font-mono-tabular text-base font-bold text-emerald-800">

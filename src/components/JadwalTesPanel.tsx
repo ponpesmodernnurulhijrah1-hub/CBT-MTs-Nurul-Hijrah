@@ -54,6 +54,8 @@ export const JadwalTesPanel: React.FC<JadwalTesPanelProps> = ({
   });
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [savingSchedule, setSavingSchedule] = useState(false);
+  const [togglingExamId, setTogglingExamId] = useState<string | null>(null);
+  const [deletingExamId, setDeletingExamId] = useState<string | null>(null);
   const [formMsg, setFormMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const formRef = useRef<HTMLFormElement | null>(null);
 
@@ -278,6 +280,39 @@ export const JadwalTesPanel: React.FC<JadwalTesPanelProps> = ({
       copyTimerRef.current = null;
       setCopiedId(null);
     }, 2000);
+  };
+
+  const handleToggleActive = async (exam: ExamSchedule) => {
+    if (togglingExamId || deletingExamId) return;
+    setFormMsg(null);
+    setTogglingExamId(exam.id);
+    try {
+      await onToggleExamActive(exam.id);
+    } catch (err) {
+      setFormMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : `Gagal mengubah status ujian "${exam.judulUjian}".`,
+      });
+    } finally {
+      setTogglingExamId(null);
+    }
+  };
+
+  const handleDeleteExam = async (exam: ExamSchedule) => {
+    if (deletingExamId || togglingExamId) return;
+    setFormMsg(null);
+    if (editingExam?.id === exam.id) resetForm();
+    setDeletingExamId(exam.id);
+    try {
+      await onDeleteExam(exam.id);
+    } catch (err) {
+      setFormMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : `Gagal menghapus jadwal "${exam.judulUjian}".`,
+      });
+    } finally {
+      setDeletingExamId(null);
+    }
   };
 
   return (
@@ -649,25 +684,30 @@ export const JadwalTesPanel: React.FC<JadwalTesPanelProps> = ({
 
               <button
                 type="button"
-                onClick={() => onToggleExamActive(exam.id)}
-                className={`btn-press inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-semibold ${
+                disabled={togglingExamId === exam.id || deletingExamId === exam.id}
+                onClick={() => void handleToggleActive(exam)}
+                className={`btn-press inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-semibold disabled:opacity-60 ${
                   exam.aktif
                     ? 'border border-amber-300/70 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25'
                     : 'bg-emerald-700 text-white hover:bg-emerald-800'
                 }`}
               >
                 <Power className="h-3.5 w-3.5" />
-                <span>{exam.aktif ? 'Hentikan Ujian' : 'Aktifkan'}</span>
+                <span>
+                  {togglingExamId === exam.id
+                    ? 'Memproses...'
+                    : exam.aktif
+                      ? 'Hentikan Ujian'
+                      : 'Aktifkan'}
+                </span>
               </button>
 
               <button
                 type="button"
-                onClick={() => {
-                  if (editingExam?.id === exam.id) resetForm();
-                  void onDeleteExam(exam.id);
-                }}
+                disabled={deletingExamId === exam.id || togglingExamId === exam.id}
+                onClick={() => void handleDeleteExam(exam)}
                 aria-label={`Hapus jadwal ${exam.judulUjian}`}
-                className="btn-press rounded-xl border border-red-300/60 bg-red-500/10 p-2 text-red-600 hover:bg-red-500/20"
+                className="btn-press rounded-xl border border-red-300/60 bg-red-500/10 p-2 text-red-600 hover:bg-red-500/20 disabled:opacity-60"
               >
                 <Trash2 className="h-4 w-4" />
               </button>

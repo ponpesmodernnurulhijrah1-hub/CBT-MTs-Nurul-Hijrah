@@ -740,12 +740,13 @@ export default function App() {
               classes={store.classes}
               exams={store.exams}
               cloudConnected={store.cloudConnected}
+              queuedMutationsCount={store.syncInfo.queuedMutationsCount}
               onExamActiveChange={(locked) => {
                 setIsExamLocked(locked);
                 if (locked) emitPetActivity('exam_started');
               }}
               onSubmitExamResult={async (payload) => {
-                await store.submitExamResult(payload);
+                const outcome = await store.submitExamResult(payload);
                 if (payload.status === 'Selesai') {
                   emitPetActivity(
                     'exam_submitted_normal',
@@ -757,6 +758,7 @@ export default function App() {
                     `Ujian ${payload.namaSiswa} terkumpul otomatis karena pelanggaran.`
                   );
                 }
+                return outcome;
               }}
               onUpsertLiveStream={store.upsertLiveStream}
               onDeleteLiveStream={store.deleteLiveStream}

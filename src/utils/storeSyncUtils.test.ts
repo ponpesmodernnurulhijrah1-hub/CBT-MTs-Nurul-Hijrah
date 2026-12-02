@@ -6,6 +6,7 @@ import {
   cascadeSubjectRename,
   chunkArray,
   chunkEntriesBySizeAndCount,
+  compactStateForLocalStorage,
   createSyncLogEntry,
   deriveSyncStatus,
   enqueuePendingMutation,
@@ -16,6 +17,10 @@ import {
   inferSyncMetadataFromLabel,
   isPermanentFirestoreError,
   mergeAndSortSyncLogs,
+  prepareExamResultForSync,
+  prepareExamScheduleForFirestore,
+  reassembleExamScheduleFromChunks,
+  removePendingMutationByOpId,
   removeUndefinedFields,
   shouldSeedInitialDatabase,
 } from './storeSyncUtils';
@@ -394,4 +399,205 @@ test('isPermanentFirestoreError identifies non-transient rejections accurately',
   assert.equal(isPermanentFirestoreError(new Error('Document exceeds the maximum allowed size')), true);
   assert.equal(isPermanentFirestoreError(new Error('Network unavailable')), false);
 });
+
+test('removePendingMutationByOpId removes only completed opId and preserves concurrently enqueued mutations', () => {
+  const initial = enqueuePendingMutation([], {
+    opId: 'op_1',
+    type: 'set',
+    colName: 'results',
+    docId: 'res_1',
+    data: { id: 'res_1' },
+    label: 'Simpan hasil res_1',
+    createdAt: 1000,
+  });
+  const concurrent = enqueuePendingMutation(initial, {
+    opId: 'op_2',
+    type: 'set',
+    colName: 'results',
+    docId: 'res_2',
+    data: { id: 'res_2' },
+    label: 'Simpan hasil res_2',
+    createdAt: 1100,
+  });
+
+  const afterRemove = removePendingMutationByOpId(concurrent, 'op_1');
+  assert.equal(afterRemove.length, 1);
+  assert.equal(afterRemove[0].opId, 'op_2');
+});
+
+test('enqueuePendingMutation retains critical results and exams over lower-priority items when capacity is reached', () => {
+  let queue = enqueuePendingMutation(
+    [],
+    {
+      opId: 'res_critical',
+      type: 'set',
+      colName: 'results',
+      docId: 'res_keep',
+      data: { id: 'res_keep' },
+      label: 'Hasil siswa penting',
+      createdAt: 1000,
+    },
+    3
+  );
+  queue = enqueuePendingMutation(
+    queue,
+    {
+      opId: 'subj_1',
+      type: 'set',
+      colName: 'subjects',
+      docId: 's1',
+      data: { id: 's1' },
+      label: 'Mapel 1',
+      createdAt: 1001,
+    },
+    3
+  );
+  queue = enqueuePendingMutation(
+    queue,
+    {
+      opId: 'subj_2',
+      type: 'set',
+      colName: 'subjects',
+      docId: 's2',
+      data: { id: 's2' },
+      label: 'Mapel 2',
+      createdAt: 1002,
+    },
+    3
+  );
+  queue = enqueuePendingMutation(
+    queue,
+    {
+      opId: 'subj_3',
+      type: 'set',
+      colName: 'subjects',
+      docId: 's3',
+      data: { id: 's3' },
+      label: 'Mapel 3',
+      createdAt: 1003,
+    },
+    3
+  );
+
+  assert.equal(queue.length, 3);
+  assert.equal(
+    queue.some((item) => item.opId === 'res_critical'),
+    true
+  );
+});
+
+test('prepareExamScheduleForFirestore & reassembleExamScheduleFromChunks round-trip inline and chunked exams', () => {
+  const makeQ = (id: string, imgLen: number): Question => ({
+    id,
+    mataPelajaran: 'Biologi',
+    tipe: 'PG',
+    pertanyaanHtml: `<p>Soal ${id}</p><img src="data:image/png;base64,${'X'.repeat(imgLen)}" />`,
+    opsi: ['A', 'B', 'C', 'D'],
+    kunciJawaban: ['A'],
+    bobot: 10,
+    createdBy: 'Guru',
+    createdAt: '2026-01-01T00:00:00Z',
+  });
+
+  const smallExam: ExamSchedule = {
+    id: 'ex_small',
+    judulUjian: 'Ujian Ringan',
+    mataPelajaran: 'Biologi',
+    kelasTarget: ['VII A'],
+    durasiMenit: 45,
+    token: 'SMAL01',
+    aktif: true,
+    acakSoal: false,
+    questionsSnapshot: [makeQ('q1', 10)],
+    createdBy: 'Guru',
+    createdAt: '2026-01-01T00:00:00Z',
+  };
+
+  const inlinePrepared = prepareExamScheduleForFirestore(smallExam, 50_000, 20_000);
+  assert.equal(inlinePrepared.isChunked, false);
+  assert.equal(inlinePrepared.chunkEntries.length, 0);
+
+  const heavyExam: ExamSchedule = {
+    ...smallExam,
+    id: 'ex_heavy',
+    judulUjian: 'Ujian Bergambar Berat',
+    questionsSnapshot: [makeQ('qh1', 400), makeQ('qh2', 400), makeQ('qh3', 400)],
+  };
+
+  const chunkedPrepared = prepareExamScheduleForFirestore(heavyExam, 600, 500);
+  assert.equal(chunkedPrepared.isChunked, true);
+  assert.ok(chunkedPrepared.chunkEntries.length >= 2);
+  assert.deepEqual(chunkedPrepared.examDoc.questionsSnapshot, []);
+
+  const chunkMap = new Map<string, Question[]>(
+    chunkedPrepared.chunkEntries.map((c) => [c.id, c.data.questions as Question[]])
+  );
+  const reassembled = reassembleExamScheduleFromChunks(chunkedPrepared.examDoc, chunkMap);
+  assert.equal(reassembled.questionsSnapshot.length, 3);
+  assert.deepEqual(
+    reassembled.questionsSnapshot.map((q) => q.id),
+    ['qh1', 'qh2', 'qh3']
+  );
+});
+
+test('prepareExamResultForSync strips undefined fields and bounds violationHistory to 50 items', () => {
+  const result: ExamResult = {
+    id: 'r_bound',
+    examId: 'e1',
+    judulUjian: 'PAS',
+    mataPelajaran: 'Matematika',
+    namaSiswa: '  Ahmad Fauzi  ',
+    noPeserta: undefined,
+    kelas: '  VIII A  ',
+    waktuSubmit: '2026-01-01T02:00:00Z',
+    skorPG: 90,
+    skorEsai: 0,
+    nilaiAkhir: 90,
+    status: 'Selesai',
+    pelanggaranTab: 1,
+    peringatanWajah: 0,
+    jawabanDetail: [],
+    violationHistory: Array.from({ length: 75 }, (_, i) => ({
+      strikeNumber: i + 1,
+      timestamp: '2026-01-01T01:00:00Z',
+      timestampMs: 1000 + i,
+      reason: `Reason ${i}`,
+    })),
+  };
+
+  const clean = prepareExamResultForSync(result);
+  assert.equal('noPeserta' in clean, false);
+  assert.equal(clean.namaSiswa, 'Ahmad Fauzi');
+  assert.equal(clean.kelas, 'VIII A');
+  assert.equal(clean.violationHistory?.length, 50);
+  assert.equal(clean.violationHistory?.[0]?.strikeNumber, 26);
+});
+
+test('compactStateForLocalStorage trims bulky question cache when exceeding byte cap while keeping exams/results', () => {
+  const heavyQuestion: Question = {
+    id: 'q_heavy',
+    mataPelajaran: 'IPA',
+    tipe: 'PG',
+    pertanyaanHtml: `<p>${'B'.repeat(2000)}</p>`,
+    opsi: ['A', 'B'],
+    kunciJawaban: ['A'],
+    bobot: 10,
+    createdBy: 'Guru',
+    createdAt: '2026-01-01T00:00:00Z',
+  };
+  const compacted = compactStateForLocalStorage(
+    {
+      questions: [heavyQuestion],
+      exams: [{ id: 'ex_1' }],
+      results: [{ id: 'res_1' }],
+      liveStreams: [{ sessionId: 's_1' }],
+    },
+    500
+  );
+  assert.deepEqual(compacted.liveStreams, []);
+  assert.deepEqual(compacted.questions, []);
+  assert.equal(compacted.exams.length, 1);
+  assert.equal(compacted.results.length, 1);
+});
+
 

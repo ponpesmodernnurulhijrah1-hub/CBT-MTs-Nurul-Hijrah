@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AsyncSemaphore,
+  computeJitteredRetryDelayMs,
   evaluateProctorHeartbeatDecision,
   pruneExpiredMapEntries,
   QueueFullError,
   runWithConcurrencyLimit,
+  shouldReconcileStaleSnapshotPending,
   shuffleFisherYates,
   SlidingWindowRateLimiter,
 } from './concurrencyUtils';
@@ -136,3 +138,49 @@ test('pruneExpiredMapEntries cleans expired IDs and keeps fresh entries', () => 
   assert.equal(m.has('old'), false);
   assert.equal(m.has('fresh'), true);
 });
+
+test('computeJitteredRetryDelayMs applies bounded exponential backoff with random jitter', () => {
+  const minAttempt0 = computeJitteredRetryDelayMs(0, 1500, 20_000, () => 0);
+  const maxAttempt0 = computeJitteredRetryDelayMs(0, 1500, 20_000, () => 1);
+  assert.equal(minAttempt0, 1500);
+  assert.ok(maxAttempt0 > minAttempt0 && maxAttempt0 <= 2500);
+
+  const capped = computeJitteredRetryDelayMs(10, 1500, 20_000, () => 1);
+  assert.equal(capped, 20_000);
+});
+
+test('shouldReconcileStaleSnapshotPending only clears phantom pending writes when idle', () => {
+  assert.equal(
+    shouldReconcileStaleSnapshotPending({
+      hasSnapshotPendingWrites: true,
+      activeWritesCount: 0,
+      queuedMutationsCount: 0,
+    }),
+    true
+  );
+  assert.equal(
+    shouldReconcileStaleSnapshotPending({
+      hasSnapshotPendingWrites: true,
+      activeWritesCount: 1,
+      queuedMutationsCount: 0,
+    }),
+    false
+  );
+  assert.equal(
+    shouldReconcileStaleSnapshotPending({
+      hasSnapshotPendingWrites: true,
+      activeWritesCount: 0,
+      queuedMutationsCount: 2,
+    }),
+    false
+  );
+  assert.equal(
+    shouldReconcileStaleSnapshotPending({
+      hasSnapshotPendingWrites: false,
+      activeWritesCount: 0,
+      queuedMutationsCount: 0,
+    }),
+    false
+  );
+});
+
