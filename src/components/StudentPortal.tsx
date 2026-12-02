@@ -22,8 +22,12 @@ import {
   VideoOff,
   X,
   Printer,
+  Download,
 } from 'lucide-react';
-import { printStudentExamReceipt } from '../utils/exportHelpers';
+import {
+  downloadStudentAnswerAndScoreBackup,
+  printStudentExamReceipt,
+} from '../utils/exportHelpers';
 import type {
   ClassItem,
   ExamResult,
@@ -37,10 +41,13 @@ import type {
 import {
   APP_EXIT_GRACE_SECONDS,
   MAX_APP_EXIT_CHANCES,
+  STUDENT_EXAM_DRAFT_LS_KEY,
   buildExamResultPayload,
   computeExitGraceSecondsLeft,
   evaluateAppExitStrike,
   getOptionLetter,
+  parseValidStudentExamDraft,
+  serializeStudentExamDraft,
   shouldDebounceAppExit,
 } from '../utils/examLogic';
 import {
@@ -73,6 +80,7 @@ interface StudentPortalProps {
   onSubmitExamResult: (result: ExamResult) => Promise<SyncMutationOutcome | void>;
   onUpsertLiveStream: (session: LiveStreamSession) => Promise<void>;
   onDeleteLiveStream: (sessionId: string) => Promise<void>;
+  onEnsureExamQuestions?: (examId: string) => Promise<Question[]>;
   onOpenQRInstall: () => void;
   onProctorWarning?: (detail: string, kind: ProctorAlertKind) => void;
   externalPrefill?: {
@@ -95,6 +103,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   onSubmitExamResult,
   onUpsertLiveStream,
   onDeleteLiveStream,
+  onEnsureExamQuestions,
   onOpenQRInstall,
   onProctorWarning,
   externalPrefill,
@@ -143,6 +152,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   const [securityBanner, setSecurityBanner] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [timerToast, setTimerToast] = useState<string | null>(null);
+  const [backupSavedFile, setBackupSavedFile] = useState<string | null>(null);
   const [persistentAlarmOnSummary, setPersistentAlarmOnSummary] = useState(false);
 
   const alarmAudioSrc = useMemo(() => getLoudAlarmAudioSrc(), []);
@@ -435,9 +445,15 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           kelas,
           entries: finalViolationHistory,
         });
+        try {
+          window.localStorage.removeItem(STUDENT_EXAM_DRAFT_LS_KEY);
+        } catch {
+          // Ignore storage errors
+        }
         await stopHardwareAndFullscreen(sessionId, isViolation);
 
         setSubmittedSummary(payload);
+        setBackupSavedFile(null);
         setStage('submitted');
         onExamActiveChange(false);
       } catch (err) {
@@ -447,7 +463,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
             ? err.message
             : 'Gagal mengirim jawaban ke server karena jaringan sibuk.';
         setSubmitError(
-          `${msg} Jawaban Anda masih tersimpan aman di perangkat — klik "Selesai & Kirim Jawaban" untuk mencoba lagi.`
+          `${msg} Jawaban Anda masih tersimpan aman di perangkat — klik "Simpan Hasil Jawaban & Nilai" sebagai cadangan atau coba kirim ulang.`
         );
       } finally {
         setIsSubmitting(false);
@@ -505,6 +521,32 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       videoRef.current.srcObject = localStream;
     }
   }, [localStream, stage]);
+
+  // Auto-save active exam draft to localStorage so crashes/reloads never lose student answers
+  useEffect(() => {
+    if (stage !== 'exam' || !activeExam || examQuestions.length === 0 || submittedRef.current) return;
+    try {
+      const draftJson = serializeStudentExamDraft({
+        examId: activeExam.id,
+        namaSiswa: namaSiswa.trim(),
+        noPeserta: noPeserta.trim() || undefined,
+        kelas,
+        questionOrderIds: examQuestions.map((q) => q.id),
+        answersMap,
+        doubtfulMap,
+        deadlineMs: examDeadlineMsRef.current,
+        tabViolations: tabViolationsRef.current,
+        faceWarnings: faceWarningsRef.current,
+        pendingResultId:
+          pendingResultIdRef.current ||
+          `res_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        updatedAt: Date.now(),
+      });
+      window.localStorage.setItem(STUDENT_EXAM_DRAFT_LS_KEY, draftJson);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [stage, activeExam, examQuestions, namaSiswa, noPeserta, kelas, answersMap, doubtfulMap]);
 
   // Wall-clock Countdown Timer & 15-min / 5-min toast alerts (immune to tab throttling)
   useEffect(() => {
@@ -811,15 +853,15 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
 
         if (videoEl && canvasEl && videoEl.readyState >= 2) {
           try {
-            canvasEl.width = 160;
-            canvasEl.height = 120;
+            canvasEl.width = 128;
+            canvasEl.height = 96;
             const ctx = canvasEl.getContext('2d');
             if (ctx) {
-              ctx.drawImage(videoEl, 0, 0, 160, 120);
+              ctx.drawImage(videoEl, 0, 0, 128, 96);
               canvasReadyForSnapshot = true;
 
               // Lightweight pixel luminance/variance check for covered/blocked camera
-              const imgData = ctx.getImageData(20, 15, 120, 90).data;
+              const imgData = ctx.getImageData(16, 12, 96, 72).data;
               let sum = 0;
               let sumSq = 0;
               const pixels = imgData.length / 4;
@@ -878,15 +920,15 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           lastTelemetrySignature,
           currentTelemetrySignature,
           hasPriorityChange,
-          heartbeatIntervalMs: 7_000,
-          snapshotIntervalMs: 14_000,
+          heartbeatIntervalMs: 25_000,
+          snapshotIntervalMs: 45_000,
         });
 
         if (decision.shouldWriteDoc) {
           let snapshotPreview: string | undefined;
           if (decision.shouldIncludeSnapshot && canvasReadyForSnapshot && canvasEl) {
             try {
-              snapshotPreview = canvasEl.toDataURL('image/jpeg', 0.42);
+              snapshotPreview = canvasEl.toDataURL('image/jpeg', 0.34);
               lastSnapshotAtMs = nowMs;
             } catch {
               // Ignore canvas serialization error
@@ -915,7 +957,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       } finally {
         isProctorTickRunning = false;
       }
-    }, 3000);
+    }, 5000);
 
     return () => {
       window.clearInterval(audioMeterId);
@@ -924,8 +966,62 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
     };
   }, [stage, localStream, activeExam, sessionId, namaSiswa, noPeserta, kelas, onUpsertLiveStream]);
 
+  const acquireStudentMediaStream = useCallback(async (): Promise<MediaStream> => {
+    // 1. Reuse already-live preview stream directly so mobile camera HAL never throws NotReadableError
+    const existingPreview = previewStreamRef.current;
+    if (existingPreview) {
+      const hasLiveVideo = existingPreview
+        .getVideoTracks()
+        .some((t) => t.readyState === 'live');
+      const hasLiveAudio = existingPreview
+        .getAudioTracks()
+        .some((t) => t.readyState === 'live');
+      if (hasLiveVideo && hasLiveAudio) {
+        previewStreamRef.current = null;
+        if (previewVideoRef.current) previewVideoRef.current.srcObject = null;
+        setPreviewActive(false);
+        setPreviewAudioLevel(0);
+        return existingPreview;
+      }
+      stopPreviewHardware();
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('Peramban tidak mendukung akses kamera dan mikrofon.');
+    }
+
+    const constraintsLadder: MediaStreamConstraints[] = [
+      { video: { facingMode: 'user', width: { ideal: 320 }, height: { ideal: 240 } }, audio: true },
+      { video: { facingMode: 'user' }, audio: true },
+      { video: true, audio: true },
+    ];
+
+    let lastErr: unknown = null;
+    for (const constraints of constraintsLadder) {
+      try {
+        return await navigator.mediaDevices.getUserMedia(constraints);
+      } catch (err) {
+        lastErr = err;
+        const errName = (err as { name?: string })?.name || '';
+        if (errName === 'NotAllowedError' || errName === 'SecurityError') {
+          throw err;
+        }
+        if (errName === 'NotReadableError' || errName === 'AbortError') {
+          await new Promise((r) => window.setTimeout(r, 250));
+          try {
+            return await navigator.mediaDevices.getUserMedia(constraints);
+          } catch (retryErr) {
+            lastErr = retryErr;
+          }
+        }
+      }
+    }
+    throw lastErr || new Error('Gagal membuka kamera dan mikrofon.');
+  }, [stopPreviewHardware]);
+
   const handleStartExam = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (startingExam) return;
     setLobbyError(null);
 
     if (!namaSiswa.trim()) {
@@ -945,96 +1041,166 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       setLobbyError('Token ujian tidak valid! Periksa kembali token dari guru pengawas.');
       return;
     }
-    if (targetExam.questionsSnapshot.length === 0) {
-      setLobbyError('Paket soal pada jadwal ujian ini masih kosong.');
-      return;
-    }
 
     setStartingExam(true);
-    stopPreviewHardware();
-    // Unlock audio immediately inside click gesture (non-blocking timeout guard)
-    await withTimeout(unlockAlarmAudio(), 700, 'Timeout unlock audio').catch(() => false);
-
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: 320, height: 240 },
-        audio: true,
-      });
+      // On-demand chunk hydration if background snapshot hasn't loaded questions yet under burst
+      let loadedQuestions = targetExam.questionsSnapshot;
+      if (loadedQuestions.length === 0 && onEnsureExamQuestions) {
+        loadedQuestions = await onEnsureExamQuestions(targetExam.id).catch(() => []);
+      }
+      if (!loadedQuestions || loadedQuestions.length === 0) {
+        setLobbyError(
+          'Paket soal pada jadwal ujian ini sedang dimuat atau masih kosong. Pastikan koneksi stabil lalu klik Mulai Ujian lagi.'
+        );
+        return;
+      }
+
+      // Unlock audio non-blockingly inside click gesture
+      void withTimeout(unlockAlarmAudio(), 700, 'Timeout unlock audio').catch(() => false);
+
+      let stream: MediaStream;
+      try {
+        stream = await acquireStudentMediaStream();
+      } catch (mediaErr) {
+        const errName = (mediaErr as { name?: string })?.name || '';
+        if (errName === 'NotReadableError') {
+          setLobbyError(
+            'Kamera atau mikrofon sedang dipakai aplikasi lain. Tutup aplikasi kamera lain lalu klik Mulai Ujian Sekarang.'
+          );
+        } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+          setLobbyError(
+            'Kamera depan atau mikrofon tidak ditemukan pada perangkat ini.'
+          );
+        } else {
+          setLobbyError(
+            'Akses KAMERA DEPAN dan MIKROFON wajib diizinkan untuk mengikuti ujian CBT ini.'
+          );
+        }
+        return;
+      }
 
       localStreamRef.current = stream;
       setLocalStream(stream);
 
       const newSessionId = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       setSessionId(newSessionId);
-      pendingResultIdRef.current = `res_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
-      // Prepare question order using unbiased Fisher-Yates shuffle
-      const qs = targetExam.acakSoal
-        ? shuffleFisherYates(targetExam.questionsSnapshot)
-        : [...targetExam.questionsSnapshot];
+      // Restore interrupted exam draft if same student & same exam still has remaining time
+      let rawDraft: string | null = null;
+      try {
+        rawDraft = window.localStorage.getItem(STUDENT_EXAM_DRAFT_LS_KEY);
+      } catch {
+        rawDraft = null;
+      }
+      const restoredDraft = parseValidStudentExamDraft(rawDraft, {
+        examId: targetExam.id,
+        namaSiswa,
+        kelas,
+      });
+
+      let qs: Question[];
+      if (restoredDraft && restoredDraft.questionOrderIds.length > 0) {
+        const qById = new Map(loadedQuestions.map((q) => [q.id, q]));
+        const ordered = restoredDraft.questionOrderIds
+          .map((id) => qById.get(id))
+          .filter((q): q is Question => Boolean(q));
+        const remaining = loadedQuestions.filter(
+          (q) => !restoredDraft.questionOrderIds.includes(q.id)
+        );
+        qs = [...ordered, ...remaining];
+      } else {
+        qs = targetExam.acakSoal ? shuffleFisherYates(loadedQuestions) : [...loadedQuestions];
+      }
+
+      pendingResultIdRef.current =
+        restoredDraft?.pendingResultId ||
+        `res_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+      const restoredViolations = restoredDraft
+        ? loadStudentSessionViolations(targetExam.id, namaSiswa, kelas)
+        : [];
+      if (!restoredDraft) {
+        clearStudentSessionViolations(targetExam.id, namaSiswa, kelas);
+      }
 
       submittedRef.current = false;
-      tabViolationsRef.current = 0;
-      faceWarningsRef.current = 0;
+      tabViolationsRef.current = restoredDraft?.tabViolations ?? 0;
+      faceWarningsRef.current = restoredDraft?.faceWarnings ?? 0;
       faceStatusRef.current = 'Wajah Terdeteksi';
       warned15Ref.current = false;
       warned5Ref.current = false;
       exitStartedAtRef.current = null;
       lastExitViolationTsRef.current = 0;
       wasFullscreenRef.current = false;
-      violationHistoryRef.current = [];
-      clearStudentSessionViolations(targetExam.id, namaSiswa, kelas);
+      violationHistoryRef.current = restoredViolations;
 
-      setActiveExam(targetExam);
+      const resolvedExam: ExamSchedule = {
+        ...targetExam,
+        questionsSnapshot: loadedQuestions,
+      };
+      setActiveExam(resolvedExam);
       setExamQuestions(qs);
       setCurrentIdx(0);
-      setAnswersMap({});
-      setDoubtfulMap({});
-      setTabViolations(0);
-      setFaceWarnings(0);
+      setAnswersMap(restoredDraft ? restoredDraft.answersMap : {});
+      setDoubtfulMap(restoredDraft ? restoredDraft.doubtfulMap : {});
+      setTabViolations(restoredDraft?.tabViolations ?? 0);
+      setFaceWarnings(restoredDraft?.faceWarnings ?? 0);
       setFaceStatus('Wajah Terdeteksi');
       setExitGraceSecondsLeft(null);
       setExitGraceReturned(false);
       setLastExitSource('');
       setSecurityBanner(null);
+      setSubmitError(null);
+      setBackupSavedFile(null);
       setMediaLockedReason(null);
-      const initialDurationSeconds = Math.max(60, targetExam.durasiMenit * 60);
-      examDeadlineMsRef.current = Date.now() + initialDurationSeconds * 1000;
-      setRemainingSeconds(initialDurationSeconds);
 
-      // Publish initial live_streams entry with bounded timeout so exam start never hangs under high concurrency
-      await withTimeout(
-        onUpsertLiveStream({
-          sessionId: newSessionId,
-          namaSiswa: namaSiswa.trim(),
-          noPeserta: noPeserta.trim() || undefined,
-          kelas,
-          mataPelajaran: targetExam.mataPelajaran,
-          judulUjian: targetExam.judulUjian,
-          examId: targetExam.id,
-          status: 'aktif',
-          audioLevel: 0,
-          pelanggaranTab: 0,
-          peringatanWajah: 0,
-          lastFaceStatus: 'Wajah Terdeteksi',
-          updatedAt: Date.now(),
-        }),
-        1800,
-        'Timeout mulai proctoring'
-      ).catch(() => {});
+      const initialDurationSeconds = Math.max(60, targetExam.durasiMenit * 60);
+      const nextDeadline =
+        restoredDraft && restoredDraft.deadlineMs > Date.now() + 5000
+          ? restoredDraft.deadlineMs
+          : Date.now() + initialDurationSeconds * 1000;
+      examDeadlineMsRef.current = nextDeadline;
+      setRemainingSeconds(Math.max(1, Math.ceil((nextDeadline - Date.now()) / 1000)));
+
+      if (restoredDraft) {
+        setTimerToast('Jawaban sebelumnya berhasil dipulihkan otomatis dari penyimpanan perangkat.');
+        if (timerToastTimerRef.current !== null) window.clearTimeout(timerToastTimerRef.current);
+        timerToastTimerRef.current = window.setTimeout(() => {
+          timerToastTimerRef.current = null;
+          setTimerToast(null);
+        }, 5000);
+      }
 
       setStage('exam');
       onExamActiveChange(true);
 
-      // Force alarm check beep on exam start so student knows security audio is active
-      playWarningBeep();
+      // Fire initial proctoring heartbeat, beep, and fullscreen non-blockingly so 100+ concurrent logins never stall
+      void onUpsertLiveStream({
+        sessionId: newSessionId,
+        namaSiswa: namaSiswa.trim(),
+        noPeserta: noPeserta.trim() || undefined,
+        kelas,
+        mataPelajaran: targetExam.mataPelajaran,
+        judulUjian: targetExam.judulUjian,
+        examId: targetExam.id,
+        status: 'aktif',
+        audioLevel: 0,
+        pelanggaranTab: tabViolationsRef.current,
+        peringatanWajah: faceWarningsRef.current,
+        lastFaceStatus: 'Wajah Terdeteksi',
+        updatedAt: Date.now(),
+      }).catch(() => {});
 
-      // Request fullscreen gently
+      try {
+        playWarningBeep();
+      } catch {
+        // Ignore audio errors
+      }
       document.documentElement.requestFullscreen?.().catch(() => {});
-    } catch {
-      setLobbyError(
-        'Akses KAMERA DEPAN dan MIKROFON wajib diizinkan untuk mengikuti ujian CBT ini.'
-      );
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : 'Gagal memulai sesi ujian.';
+      setLobbyError(`${msg} Silakan coba klik Mulai Ujian Sekarang kembali.`);
     } finally {
       setStartingExam(false);
     }
@@ -1054,6 +1220,30 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       setMediaLockedReason('Izin kamera dan mikrofon masih ditolak. Mohon aktifkan di pengaturan browser.');
     }
   };
+
+  const handleDownloadCurrentDraftBackup = useCallback(() => {
+    if (!activeExam) return;
+    const examOrdered: ExamSchedule = {
+      ...activeExam,
+      questionsSnapshot: examQuestions,
+    };
+    const draftPayload = buildExamResultPayload({
+      id: pendingResultIdRef.current ?? undefined,
+      exam: examOrdered,
+      namaSiswa,
+      noPeserta: noPeserta.trim() || undefined,
+      kelas,
+      answersMap,
+      doubtfulMap,
+      status: 'Selesai',
+      pelanggaranTab: tabViolationsRef.current,
+      peringatanWajah: faceWarningsRef.current,
+      alasanSubmit: 'Cadangan Jawaban & Nilai Siswa (Sebelum/Saat Pengiriman)',
+      violationHistory: violationHistoryRef.current,
+    });
+    const savedName = downloadStudentAnswerAndScoreBackup(draftPayload, examOrdered);
+    setBackupSavedFile(savedName);
+  }, [activeExam, examQuestions, namaSiswa, noPeserta, kelas, answersMap, doubtfulMap]);
 
   const setAnswerForQuestion = (q: Question, value: string) => {
     setAnswersMap((prev) => {
@@ -1635,20 +1825,36 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
               </div>
             </div>
 
-            <div className="mt-6 flex flex-col sm:flex-row gap-2.5">
+            <div className="mt-6 flex flex-col sm:flex-row flex-wrap gap-2.5">
+              <button
+                type="button"
+                data-testid="student-download-backup-btn"
+                onClick={() => {
+                  const saved = downloadStudentAnswerAndScoreBackup(
+                    submittedSummary,
+                    activeExam || undefined
+                  );
+                  setBackupSavedFile(saved);
+                }}
+                className="btn-press inline-flex flex-1 min-w-[200px] items-center justify-center gap-2 rounded-xl border border-emerald-500/50 bg-emerald-500/15 px-4 py-3 text-xs font-bold text-emerald-950 hover:bg-emerald-500/25"
+              >
+                <Download className="h-4 w-4 text-emerald-700 shrink-0" />
+                <span>Simpan Hasil Jawaban &amp; Nilai</span>
+              </button>
               <button
                 type="button"
                 onClick={() => printStudentExamReceipt(submittedSummary, activeExam || undefined)}
                 className="btn-press inline-flex flex-1 items-center justify-center gap-2 rounded-xl border border-white/75 bg-white/75 px-4 py-3 text-xs font-bold text-slate-800 hover:bg-white"
               >
-                <Printer className="h-4 w-4 text-emerald-700" />
-                <span>Cetak / Simpan Bukti Jawaban</span>
+                <Printer className="h-4 w-4 text-emerald-700 shrink-0" />
+                <span>Cetak Bukti</span>
               </button>
               <button
                 type="button"
                 onClick={() => {
                   stopLoudSiren();
                   setPersistentAlarmOnSummary(false);
+                  setBackupSavedFile(null);
                   setStage('lobby');
                   setSubmittedSummary(null);
                   setTokenInput('');
@@ -1658,6 +1864,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                 Kembali ke Beranda Ujian
               </button>
             </div>
+            {backupSavedFile && (
+              <p className="mt-2.5 text-[11px] font-semibold text-emerald-800">
+                File cadangan tersimpan: {backupSavedFile}
+              </p>
+            )}
           </div>
         </main>
       </>
@@ -1820,7 +2031,16 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
               <AlertTriangle className="h-5 w-5 shrink-0 text-amber-700" />
               <span>{submitError}</span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="student-error-save-backup-btn"
+                onClick={handleDownloadCurrentDraftBackup}
+                className="btn-press inline-flex items-center gap-1.5 rounded-xl border border-amber-400 bg-white px-3 py-1.5 text-[11px] font-bold text-amber-950 hover:bg-amber-100/60"
+              >
+                <Download className="h-3.5 w-3.5 text-emerald-700" />
+                <span>Simpan Hasil Jawaban &amp; Nilai</span>
+              </button>
               <button
                 type="button"
                 disabled={isSubmitting}
@@ -2355,7 +2575,24 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                 </button>
               </div>
 
-              <div className="mt-5 flex justify-end gap-2">
+              <div className="mt-4">
+                <button
+                  type="button"
+                  data-testid="student-save-draft-backup-btn"
+                  onClick={handleDownloadCurrentDraftBackup}
+                  className="btn-press flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/45 bg-emerald-500/10 px-4 py-2.5 text-xs font-bold text-emerald-950 hover:bg-emerald-500/20"
+                >
+                  <Download className="h-4 w-4 text-emerald-700 shrink-0" />
+                  <span>Simpan Hasil Jawaban &amp; Nilai (Cadangan)</span>
+                </button>
+                {backupSavedFile && (
+                  <p className="mt-1.5 text-center text-[11px] font-semibold text-emerald-800">
+                    Tersimpan ke perangkat: {backupSavedFile}
+                  </p>
+                )}
+              </div>
+
+              <div className="mt-4 flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setShowConfirmSubmit(false)}

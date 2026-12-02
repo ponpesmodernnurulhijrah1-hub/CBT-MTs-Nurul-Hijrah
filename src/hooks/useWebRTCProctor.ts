@@ -37,12 +37,34 @@ export function useStudentWebRTCPublisher(params: {
     });
 
     const streamDocRef = doc(db, 'live_streams', sessionId);
+    let iceBatch: string[] = [];
+    let iceFlushTimer: number | null = null;
+
+    const flushIceBatch = () => {
+      if (iceFlushTimer !== null) {
+        window.clearTimeout(iceFlushTimer);
+        iceFlushTimer = null;
+      }
+      if (closed || iceBatch.length === 0) {
+        iceBatch = [];
+        return;
+      }
+      const batchToSend = iceBatch;
+      iceBatch = [];
+      updateDoc(streamDocRef, {
+        studentIceCandidates: arrayUnion(...batchToSend),
+      }).catch(() => {});
+    };
 
     pc.onicecandidate = (event) => {
-      if (event.candidate && !closed) {
-        updateDoc(streamDocRef, {
-          studentIceCandidates: arrayUnion(JSON.stringify(event.candidate.toJSON())),
-        }).catch(() => {});
+      if (closed) return;
+      if (event.candidate) {
+        iceBatch.push(JSON.stringify(event.candidate.toJSON()));
+        if (iceFlushTimer === null) {
+          iceFlushTimer = window.setTimeout(flushIceBatch, 450);
+        }
+      } else {
+        flushIceBatch();
       }
     };
 
@@ -121,6 +143,11 @@ export function useStudentWebRTCPublisher(params: {
 
     return () => {
       closed = true;
+      if (iceFlushTimer !== null) {
+        window.clearTimeout(iceFlushTimer);
+        iceFlushTimer = null;
+      }
+      iceBatch = [];
       unsub();
       pc.onicecandidate = null;
       pc.close();
@@ -166,12 +193,34 @@ export function useProctorWebRTCViewer(session: LiveStreamSession, enabled: bool
     };
 
     const streamDocRef = doc(db, 'live_streams', session.sessionId);
+    let proctorIceBatch: string[] = [];
+    let proctorIceTimer: number | null = null;
+
+    const flushProctorIceBatch = () => {
+      if (proctorIceTimer !== null) {
+        window.clearTimeout(proctorIceTimer);
+        proctorIceTimer = null;
+      }
+      if (closed || proctorIceBatch.length === 0) {
+        proctorIceBatch = [];
+        return;
+      }
+      const batchToSend = proctorIceBatch;
+      proctorIceBatch = [];
+      updateDoc(streamDocRef, {
+        proctorIceCandidates: arrayUnion(...batchToSend),
+      }).catch(() => {});
+    };
 
     pc.onicecandidate = (event) => {
-      if (event.candidate && !closed) {
-        updateDoc(streamDocRef, {
-          proctorIceCandidates: arrayUnion(JSON.stringify(event.candidate.toJSON())),
-        }).catch(() => {});
+      if (closed) return;
+      if (event.candidate) {
+        proctorIceBatch.push(JSON.stringify(event.candidate.toJSON()));
+        if (proctorIceTimer === null) {
+          proctorIceTimer = window.setTimeout(flushProctorIceBatch, 450);
+        }
+      } else {
+        flushProctorIceBatch();
       }
     };
 
@@ -212,6 +261,11 @@ export function useProctorWebRTCViewer(session: LiveStreamSession, enabled: bool
 
     return () => {
       closed = true;
+      if (proctorIceTimer !== null) {
+        window.clearTimeout(proctorIceTimer);
+        proctorIceTimer = null;
+      }
+      proctorIceBatch = [];
       pc.onicecandidate = null;
       pc.ontrack = null;
       pc.onconnectionstatechange = null;

@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildExamResultsCsv, buildStudentExamReceiptHtml } from './exportHelpers';
+import {
+  buildExamResultsCsv,
+  buildStudentBackupFilename,
+  buildStudentExamReceiptHtml,
+} from './exportHelpers';
 import type { ExamResult, ExamSchedule } from '../types/cbt';
 
 const sampleResult: ExamResult = {
@@ -70,11 +74,25 @@ test('buildExamResultsCsv includes No. Peserta, scores, and escapes commas safel
   assert.ok(lines[1].includes('Selesai (Normal)'));
 });
 
-test('buildStudentExamReceiptHtml renders official CBT receipt with student metadata and answers', () => {
+test('buildStudentExamReceiptHtml renders official CBT receipt with student metadata, scores, and answers', () => {
   const html = buildStudentExamReceiptHtml(sampleResult, sampleExam);
-  assert.ok(html.includes('BUKTI JAWABAN UJIAN - CBT MTs NURUL HIJRAH'));
+  assert.ok(html.includes('BUKTI JAWABAN &amp; NILAI UJIAN - CBT MTs NURUL HIJRAH'));
   assert.ok(html.includes('Fatimah Az-Zahra'));
   assert.ok(html.includes('07-0018'));
   assert.ok(html.includes('Penilaian Akhir Semester'));
   assert.ok(html.includes('Hasil dari 6'));
+  assert.ok(html.includes('Skor Objektif (PG)'));
+  assert.ok(html.includes('>90<'));
+  assert.ok(html.includes('>85<'));
+  assert.ok(html.includes('>88<'));
+  assert.ok(html.includes('Benar'));
+});
+
+test('buildStudentBackupFilename generates sanitized HTML filename from student, subject, and submit date', () => {
+  const filename = buildStudentBackupFilename({
+    namaSiswa: 'Fatimah Az-Zahra / VII-A',
+    mataPelajaran: 'Bahasa Arab & Fiqih',
+    waktuSubmit: '2026-12-02T04:10:00.000Z',
+  });
+  assert.equal(filename, 'Jawaban_Nilai_Fatimah_Az-Zahra_VII-A_Bahasa_Arab_Fiqih_2026-12-02.html');
 });

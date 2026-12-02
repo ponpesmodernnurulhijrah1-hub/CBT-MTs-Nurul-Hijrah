@@ -404,3 +404,81 @@ export function computeClassAverages(results: ExamResult[]) {
     }))
     .sort((a, b) => a.kelas.localeCompare(b.kelas));
 }
+
+export const STUDENT_EXAM_DRAFT_LS_KEY = 'cbt_student_exam_draft_v1';
+
+export interface StudentExamDraft {
+  examId: string;
+  namaSiswa: string;
+  noPeserta?: string;
+  kelas: string;
+  questionOrderIds: string[];
+  answersMap: Record<string, string[]>;
+  doubtfulMap: Record<string, boolean>;
+  deadlineMs: number;
+  tabViolations: number;
+  faceWarnings: number;
+  pendingResultId: string;
+  updatedAt: number;
+}
+
+export function normalizeStudentIdentityKey(name: string, kelas: string): string {
+  return `${name.trim().toLowerCase()}::${kelas.trim().toLowerCase()}`;
+}
+
+export function serializeStudentExamDraft(draft: StudentExamDraft): string {
+  return JSON.stringify(draft);
+}
+
+export function parseValidStudentExamDraft(
+  rawJson: string | null | undefined,
+  params: {
+    examId: string;
+    namaSiswa: string;
+    kelas: string;
+    nowMs?: number;
+  }
+): StudentExamDraft | null {
+  if (!rawJson) return null;
+  try {
+    const parsed = JSON.parse(rawJson) as Partial<StudentExamDraft> | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.examId !== params.examId) return null;
+    if (
+      normalizeStudentIdentityKey(String(parsed.namaSiswa || ''), String(parsed.kelas || '')) !==
+      normalizeStudentIdentityKey(params.namaSiswa, params.kelas)
+    ) {
+      return null;
+    }
+    const nowMs = params.nowMs ?? Date.now();
+    if (typeof parsed.deadlineMs !== 'number' || parsed.deadlineMs <= nowMs + 5000) {
+      return null;
+    }
+    if (!parsed.answersMap || typeof parsed.answersMap !== 'object') return null;
+    return {
+      examId: parsed.examId,
+      namaSiswa: String(parsed.namaSiswa || params.namaSiswa),
+      noPeserta: parsed.noPeserta ? String(parsed.noPeserta) : undefined,
+      kelas: String(parsed.kelas || params.kelas),
+      questionOrderIds: Array.isArray(parsed.questionOrderIds)
+        ? parsed.questionOrderIds.map((id) => String(id))
+        : [],
+      answersMap: parsed.answersMap as Record<string, string[]>,
+      doubtfulMap:
+        parsed.doubtfulMap && typeof parsed.doubtfulMap === 'object'
+          ? (parsed.doubtfulMap as Record<string, boolean>)
+          : {},
+      deadlineMs: parsed.deadlineMs,
+      tabViolations: typeof parsed.tabViolations === 'number' ? parsed.tabViolations : 0,
+      faceWarnings: typeof parsed.faceWarnings === 'number' ? parsed.faceWarnings : 0,
+      pendingResultId: String(
+        parsed.pendingResultId ||
+          `res_${nowMs}_${Math.random().toString(36).slice(2, 7)}`
+      ),
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : nowMs,
+    };
+  } catch {
+    return null;
+  }
+}
+

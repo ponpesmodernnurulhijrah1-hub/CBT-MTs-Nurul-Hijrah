@@ -109,14 +109,15 @@ registerRoute(
 
 async function purgeOutdatedRuntimeCaches(purgeAllAppCaches = false): Promise<boolean> {
   const keys = await self.caches.keys();
+  const isCurrentBucket = (key: string) =>
+    key === PAGES_CACHE ||
+    key === ASSETS_CACHE ||
+    key === IMAGES_CACHE ||
+    key === MANIFEST_CACHE ||
+    key.includes(HASH_TAG);
+
   const hadStaleCaches = keys.some(
-    (key) =>
-      (key.startsWith('cbt-nurul-hijrah-') || key.startsWith('workbox-')) &&
-      key !== PAGES_CACHE &&
-      key !== ASSETS_CACHE &&
-      key !== IMAGES_CACHE &&
-      key !== MANIFEST_CACHE &&
-      !key.includes(HASH_TAG)
+    (key) => key !== 'google-fonts-cache' && !isCurrentBucket(key) && !key.includes('workbox-precache')
   );
   await Promise.all(
     keys.map((key) => {
@@ -124,14 +125,7 @@ async function purgeOutdatedRuntimeCaches(purgeAllAppCaches = false): Promise<bo
       if (purgeAllAppCaches) {
         return self.caches.delete(key);
       }
-      if (
-        (key.startsWith('cbt-nurul-hijrah-') || key.startsWith('workbox-')) &&
-        key !== PAGES_CACHE &&
-        key !== ASSETS_CACHE &&
-        key !== IMAGES_CACHE &&
-        key !== MANIFEST_CACHE &&
-        !key.includes('workbox-precache')
-      ) {
+      if (!isCurrentBucket(key) && !key.includes('workbox-precache')) {
         return self.caches.delete(key);
       }
       return Promise.resolve(false);

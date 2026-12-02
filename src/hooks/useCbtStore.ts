@@ -5,6 +5,7 @@ import {
   doc,
   getDoc,
   getDocFromServer,
+  getDocs,
   getDocsFromServer,
   limit,
   onSnapshot,
@@ -77,8 +78,11 @@ import {
 } from '../utils/updaterLogic';
 import {
   computeJitteredRetryDelayMs,
+  findOrphanedExamChunkIds,
+  partitionLiveStreamsByFreshness,
   pruneExpiredMapEntries,
   runWithConcurrencyLimit,
+  selectStaleSyncLogIdsForPruning,
   shouldReconcileStaleSnapshotPending,
 } from '../utils/concurrencyUtils';
 
@@ -599,11 +603,16 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
   const queueRetryAttemptRef = useRef<number>(0);
   const examChunksCacheRef = useRef<Map<string, Question[]>>(new Map());
   const examsSnapSeqRef = useRef<number>(0);
+  const lastLiveStreamPruneAtRef = useRef<number>(0);
+  const lastSyncLogsPruneAtRef = useRef<number>(0);
 
   const hydrateExamsFromRawDocs = useCallback(
     async (rawDocs: Array<Record<string, unknown>>, fallbackList?: ExamSchedule[]): Promise<ExamSchedule[]> => {
+      const isStudent = actorContextRef.current.role === 'siswa';
       const missingChunkIds = new Set<string>();
       for (const raw of rawDocs) {
+        // Students only need question chunks for currently active exams to avoid unnecessary reads
+        if (isStudent && raw.aktif === false) continue;
         const inlineQs = Array.isArray(raw.questionsSnapshot) ? raw.questionsSnapshot : [];
         const chunkIds = Array.isArray(raw.snapshotChunkIds)
           ? raw.snapshotChunkIds.map((id) => String(id)).filter(Boolean)
@@ -656,6 +665,51 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
     },
     []
   );
+
+  const ensureExamQuestionsLoaded = useCallback(async (examId: string): Promise<Question[]> => {
+    const existing = stateRef.current.exams.find((e) => e.id === examId);
+    if (existing && Array.isArray(existing.questionsSnapshot) && existing.questionsSnapshot.length > 0) {
+      return existing.questionsSnapshot;
+    }
+
+    let rawExam: Record<string, unknown> | null = existing
+      ? (existing as unknown as Record<string, unknown>)
+      : null;
+
+    const existingChunks = Array.isArray(existing?.snapshotChunkIds)
+      ? existing!.snapshotChunkIds
+      : [];
+
+    if (!rawExam || (existingChunks.length === 0 && (!existing?.questionsSnapshot || existing.questionsSnapshot.length === 0))) {
+      try {
+        const snap = await withTimeout(
+          getDoc(doc(db, 'exams', examId)),
+          4500,
+          'Timeout memuat detail jadwal ujian.'
+        );
+        if (snap.exists()) {
+          rawExam = { ...(snap.data() as Record<string, unknown>), id: snap.id };
+        }
+      } catch {
+        // Ignore and fallback to local state
+      }
+    }
+
+    if (!rawExam) return existing?.questionsSnapshot || [];
+
+    const hydrated = await hydrateExamsFromRawDocs([rawExam], stateRef.current.exams);
+    const resolvedExam = hydrated[0];
+    if (resolvedExam && resolvedExam.questionsSnapshot.length > 0) {
+      setState((prev) => ({
+        ...prev,
+        exams: prev.exams.some((e) => e.id === examId)
+          ? prev.exams.map((e) => (e.id === examId ? resolvedExam : e))
+          : prev.exams,
+      }));
+      return resolvedExam.questionsSnapshot;
+    }
+    return existing?.questionsSnapshot || [];
+  }, [hydrateExamsFromRawDocs]);
 
   const refreshPendingSnapshotFlag = useCallback(() => {
     const anyPending = Object.values(pendingColWritesRef.current).some(Boolean);
@@ -1068,33 +1122,32 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
       await flushPendingQueue();
 
       const roleNow = actorContextRef.current.role;
-      const basePromises = [
-        getDocFromServer(doc(db, 'settings', 'cbt_bootstrap')).catch(() => null),
-        getDocsFromServer(collection(db, 'subjects')),
-        getDocsFromServer(collection(db, 'classes')),
-        getDocsFromServer(collection(db, 'teachers')),
-        getDocsFromServer(collection(db, 'admins')),
-        getDocsFromServer(collection(db, 'exams')),
-      ] as const;
-
-      const heavyPromises =
-        roleNow !== 'siswa'
-          ? ([
-              getDocsFromServer(collection(db, 'questions')),
-              getDocsFromServer(collection(db, 'results')),
-            ] as const)
-          : null;
-
-      const [baseSnaps, heavySnaps] = await withTimeout(
+      const [metaSnap, subjSnap, clsSnap, examSnap] = await withTimeout(
         Promise.all([
-          Promise.all(basePromises),
-          heavyPromises ? Promise.all(heavyPromises) : Promise.resolve(null),
+          getDocFromServer(doc(db, 'settings', 'cbt_bootstrap')).catch(() => null),
+          getDocsFromServer(collection(db, 'subjects')),
+          getDocsFromServer(collection(db, 'classes')),
+          getDocsFromServer(collection(db, 'exams')),
         ]),
         DEFAULT_CONNECTION_TIMEOUT_MS,
         'Sinkronisasi manual ke database pusat melewati batas waktu.'
       );
+      void metaSnap;
 
-      const [, subjSnap, clsSnap, teachSnap, adminSnap, examSnap] = baseSnaps;
+      const staffSnaps =
+        roleNow !== 'siswa'
+          ? await withTimeout(
+              Promise.all([
+                getDocsFromServer(collection(db, 'teachers')),
+                getDocsFromServer(collection(db, 'admins')),
+                getDocsFromServer(collection(db, 'questions')),
+                getDocsFromServer(collection(db, 'results')),
+              ]),
+              DEFAULT_CONNECTION_TIMEOUT_MS,
+              'Sinkronisasi data guru/admin/soal melewati batas waktu.'
+            )
+          : null;
+
       const primaryAdmin = await buildPrimaryAdminAccount();
 
       const filterServerCol = (
@@ -1131,8 +1184,21 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           }) as unknown as ClassItem[])
         : null;
 
-      const nextTeachers = !teachSnap.empty
-        ? (filterServerCol('teachers', teachSnap.docs).map((d) => {
+      const nextExams = !examSnap.empty
+        ? await hydrateExamsFromRawDocs(
+            filterServerCol('exams', examSnap.docs),
+            stateRef.current.exams
+          )
+        : null;
+
+      let nextTeachers: TeacherAccount[] | null = null;
+      let cleanAdmins: AdminAccount[] = [];
+      let nextQuestions: Question[] | null = null;
+      let nextResults: ExamResult[] | null = null;
+      if (staffSnaps) {
+        const [teachSnap, adminSnap, qSnap, rSnap] = staffSnaps;
+        if (!teachSnap.empty) {
+          nextTeachers = filterServerCol('teachers', teachSnap.docs).map((d) => {
             const primaryMapel = String(d.mataPelajaran || d.mapel || 'Matematika');
             const list = Array.isArray(d.mataPelajaranList)
               ? d.mataPelajaranList.map((m) => String(m)).filter(Boolean)
@@ -1148,28 +1214,15 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
               aktif: d.aktif !== false,
               createdAt: String(d.createdAt || new Date().toISOString()),
             };
-          }) as unknown as TeacherAccount[])
-        : null;
-
-      const nextExams = !examSnap.empty
-        ? await hydrateExamsFromRawDocs(
-            filterServerCol('exams', examSnap.docs),
-            stateRef.current.exams
-          )
-        : null;
-
-      const rawAdmins = adminSnap.docs.map((d) => ({
-        ...(d.data() as Record<string, unknown>),
-        id: d.id,
-      })) as unknown as AdminAccount[];
-      const cleanAdmins = rawAdmins.filter(
-        (a) => !LEGACY_ADMIN_IDS.includes(a.id) && a.id !== PRIMARY_ADMIN_ID
-      );
-
-      let nextQuestions: Question[] | null = null;
-      let nextResults: ExamResult[] | null = null;
-      if (heavySnaps) {
-        const [qSnap, rSnap] = heavySnaps;
+          }) as unknown as TeacherAccount[];
+        }
+        const rawAdmins = adminSnap.docs.map((d) => ({
+          ...(d.data() as Record<string, unknown>),
+          id: d.id,
+        })) as unknown as AdminAccount[];
+        cleanAdmins = rawAdmins.filter(
+          (a) => !LEGACY_ADMIN_IDS.includes(a.id) && a.id !== PRIMARY_ADMIN_ID
+        );
         if (!qSnap.empty || hadCloudDocsRef.current.questions || cloudSeededConfirmRef.current) {
           if (!qSnap.empty) hadCloudDocsRef.current.questions = true;
           nextQuestions = filterServerCol('questions', qSnap.docs).map((d) => ({
@@ -1340,15 +1393,8 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
         );
 
         const metaRef = doc(db, 'settings', 'cbt_bootstrap');
-        const [metaSnap, subjSnap, clsSnap, teachSnap, adminSnap, examSnap] = await withTimeout(
-          Promise.all([
-            getDocFromServer(metaRef),
-            getDocsFromServer(collection(db, 'subjects')),
-            getDocsFromServer(collection(db, 'classes')),
-            getDocsFromServer(collection(db, 'teachers')),
-            getDocsFromServer(collection(db, 'admins')),
-            getDocsFromServer(collection(db, 'exams')),
-          ]),
+        const metaSnap = await withTimeout(
+          getDocFromServer(metaRef),
           DEFAULT_CONNECTION_TIMEOUT_MS,
           'Koneksi ke database pusat melewati batas waktu (6,5 detik).'
         );
@@ -1410,72 +1456,6 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           questions: true,
           results: true,
         };
-
-        const primaryAdmin = await buildPrimaryAdminAccount();
-        if (!active) return;
-
-        const filterSnap = (colName: string, snapDocs: typeof subjSnap.docs) =>
-          normalizeServerDocs(
-            colName,
-            filterOutPendingDeletes(
-              snapDocs.map((d) => ({ ...(d.data() as Record<string, unknown>), id: d.id })),
-              pendingDeletedIdsRef.current,
-              (d) => `${colName}:${String((d as Record<string, unknown>).id)}`
-            )
-          );
-
-        const nextSubjects = !subjSnap.empty
-          ? (filterSnap('subjects', subjSnap.docs) as unknown as SubjectItem[])
-          : null;
-        const nextClasses = !clsSnap.empty
-          ? (filterSnap('classes', clsSnap.docs) as unknown as ClassItem[])
-          : null;
-        const nextTeachers = !teachSnap.empty
-          ? (filterSnap('teachers', teachSnap.docs) as unknown as TeacherAccount[])
-          : null;
-        const nextExams = !examSnap.empty
-          ? await hydrateExamsFromRawDocs(
-              filterOutPendingDeletes(
-                examSnap.docs.map((d) => ({ ...(d.data() as Record<string, unknown>), id: d.id })),
-                pendingDeletedIdsRef.current,
-                (d) => `exams:${String((d as Record<string, unknown>).id)}`
-              ),
-              stateRef.current.exams
-            )
-          : null;
-
-        const rawAdmins = adminSnap.docs.map((d) => ({
-          ...(d.data() as Record<string, unknown>),
-          id: d.id,
-        })) as unknown as AdminAccount[];
-        const cleanAdmins = rawAdmins.filter(
-          (a) => !LEGACY_ADMIN_IDS.includes(a.id) && a.id !== PRIMARY_ADMIN_ID
-        );
-
-        let initStateSnapshot: CbtDatabaseState | null = null;
-        setState((prev) => {
-          const next: CbtDatabaseState = {
-            ...prev,
-            subjects: nextSubjects ?? prev.subjects,
-            classes: nextClasses ?? prev.classes,
-            teachers: nextTeachers ?? prev.teachers,
-            admins: [primaryAdmin, ...cleanAdmins],
-            exams: nextExams ?? prev.exams,
-          };
-          initStateSnapshot = next;
-          return next;
-        });
-        queueMicrotask(() => {
-          if (!initStateSnapshot) return;
-          try {
-            bcRef.current?.postMessage({
-              type: 'SYNC_STATE',
-              payload: { ...initStateSnapshot, liveStreams: [] },
-            });
-          } catch {
-            // Ignore broadcast errors
-          }
-        });
 
         clearAutoRetryTimer();
         setCloudConnected(true);
@@ -1818,8 +1798,6 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
 
     subscribeCoreCollection('subjects', 'subjects');
     subscribeCoreCollection('classes', 'classes');
-    subscribeCoreCollection('teachers', 'teachers');
-    subscribeCoreCollection('admins', 'admins');
     subscribeCoreCollection('exams', 'exams');
 
     // Global cross-device real-time sync pulse listener (updates sync status & appVersion across ALL devices)
@@ -1993,7 +1971,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
     };
   }, [flushPendingQueue, hydrateExamsFromRawDocs, refreshPendingSnapshotFlag, scheduleSaveLocalState]);
 
-  // Heavy collections (questions bank, all results, all live webcam streams) ONLY subscribe for Guru & Admin
+  // Staff & heavy collections (teachers, admins, questions, results, live_streams, sync_logs) ONLY subscribe for Guru & Admin
   useEffect(() => {
     if (activeRole === 'siswa') return;
 
@@ -2009,7 +1987,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
         const unsub = onSnapshot(
           collection(db, colName),
           { includeMetadataChanges: true },
-          (snap) => {
+          async (snap) => {
             if (!active) return;
             if (colName !== 'live_streams') {
               pendingColWritesRef.current[colName] = snap.metadata.hasPendingWrites;
@@ -2022,6 +2000,53 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
                 setLastSyncedAt(new Date().toISOString());
               }
             }
+
+            if (colName === 'admins') {
+              const primaryAdmin = await buildPrimaryAdminAccount();
+              if (!active) return;
+              const rawAdmins = snap.docs.map((d) => ({
+                ...(d.data() as Record<string, unknown>),
+                id: d.id,
+              })) as unknown as AdminAccount[];
+
+              const hasLegacy = rawAdmins.some((a) => LEGACY_ADMIN_IDS.includes(a.id));
+              const hasUpdatedPrimary = rawAdmins.some(
+                (a) =>
+                  a.id === PRIMARY_ADMIN_ID &&
+                  a.usernameHash === primaryAdmin.usernameHash &&
+                  a.passwordHash === primaryAdmin.passwordHash
+              );
+
+              if ((!hasUpdatedPrimary || hasLegacy) && !adminMigratedRef.current) {
+                adminMigratedRef.current = true;
+                try {
+                  const batch = writeBatch(db);
+                  LEGACY_ADMIN_IDS.forEach((legacyId) => {
+                    if (rawAdmins.some((a) => a.id === legacyId)) {
+                      batch.delete(doc(db, 'admins', legacyId));
+                    }
+                  });
+                  batch.set(
+                    doc(db, 'admins', PRIMARY_ADMIN_ID),
+                    removeUndefinedFields(primaryAdmin)
+                  );
+                  await withTimeout(
+                    batch.commit(),
+                    DEFAULT_CONNECTION_TIMEOUT_MS,
+                    'Migrasi admin melewati batas waktu.'
+                  );
+                } catch {
+                  // Ignore migration timeout
+                }
+              }
+
+              const cleanAdmins = rawAdmins.filter(
+                (a) => !LEGACY_ADMIN_IDS.includes(a.id) && a.id !== PRIMARY_ADMIN_ID
+              );
+              setState((prev) => ({ ...prev, admins: [primaryAdmin, ...cleanAdmins] }));
+              return;
+            }
+
             if (
               snap.empty &&
               !hadCloudDocsRef.current[colName] &&
@@ -2041,7 +2066,44 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
               (d) => `${colName}:${String((d as Record<string, unknown>)[idField])}`
             );
 
+            if (colName === 'live_streams') {
+              const nowMs = Date.now();
+              const { freshSessions, staleSessionIdsForDelete } = partitionLiveStreamsByFreshness(
+                rawDocs as unknown as LiveStreamSession[],
+                nowMs
+              );
+              setState((prev) => ({ ...prev, liveStreams: freshSessions }));
+              if (
+                staleSessionIdsForDelete.length > 0 &&
+                nowMs - lastLiveStreamPruneAtRef.current >= 120_000 &&
+                (typeof navigator === 'undefined' || navigator.onLine)
+              ) {
+                lastLiveStreamPruneAtRef.current = nowMs;
+                void commitFirestoreDeleteChunks('live_streams', staleSessionIdsForDelete, 4500).catch(
+                  () => {}
+                );
+              }
+              return;
+            }
+
             const normalizedDocs = rawDocs.map((d) => {
+              if (colName === 'teachers') {
+                const primaryMapel = String(d.mataPelajaran || d.mapel || 'Matematika');
+                const list = Array.isArray(d.mataPelajaranList)
+                  ? d.mataPelajaranList.map((m) => String(m)).filter(Boolean)
+                  : [primaryMapel];
+                return {
+                  ...d,
+                  nama: String(d.nama || ''),
+                  mataPelajaran: primaryMapel,
+                  mataPelajaranList: Array.from(new Set([primaryMapel, ...list])),
+                  usernameHash: String(d.usernameHash || ''),
+                  usernameMasked: '••••••••',
+                  passwordHash: String(d.passwordHash || d.passHash || ''),
+                  aktif: d.aktif !== false,
+                  createdAt: String(d.createdAt || new Date().toISOString()),
+                };
+              }
               if (colName === 'results') {
                 return {
                   ...d,
@@ -2074,6 +2136,8 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
       }
     };
 
+    subscribeHeavyCollection('teachers', 'teachers');
+    subscribeHeavyCollection('admins', 'admins');
     subscribeHeavyCollection('questions', 'questions');
     subscribeHeavyCollection('results', 'results');
     subscribeHeavyCollection('live_streams', 'liveStreams', 'sessionId');
@@ -2094,6 +2158,34 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
               id: d.id,
             })) as unknown as SyncLogEntry[];
             setSyncLogs((prev) => mergeAndSortSyncLogs(prev, cloudLogs, MAX_SYNC_LOGS));
+
+            const nowMs = Date.now();
+            if (
+              nowMs - lastSyncLogsPruneAtRef.current >= 5 * 60_000 &&
+              (typeof navigator === 'undefined' || navigator.onLine)
+            ) {
+              lastSyncLogsPruneAtRef.current = nowMs;
+              void getDocs(
+                query(collection(db, 'sync_logs'), orderBy('timestampMs', 'desc'), limit(200))
+              )
+                .then((fullSnap) => {
+                  if (!active || fullSnap.empty) return;
+                  const logItems = fullSnap.docs.map((d) => {
+                    const data = d.data() as { timestampMs?: number };
+                    return { id: d.id, timestampMs: data.timestampMs };
+                  });
+                  const staleIds = selectStaleSyncLogIdsForPruning(
+                    logItems,
+                    MAX_SYNC_LOGS,
+                    7 * 24 * 60 * 60 * 1000,
+                    nowMs
+                  );
+                  if (staleIds.length > 0) {
+                    return commitFirestoreDeleteChunks('sync_logs', staleIds, 4500);
+                  }
+                })
+                .catch(() => {});
+            }
           },
           () => {}
         );
@@ -2754,6 +2846,12 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
         }
       }
 
+      const nextChunkIds = prepared.isChunked ? prepared.chunkEntries.map((c) => c.id) : [];
+      const orphanedChunkIds = findOrphanedExamChunkIds(prevExam?.snapshotChunkIds, nextChunkIds);
+      for (const cid of orphanedChunkIds) {
+        examChunksCacheRef.current.delete(cid);
+      }
+
       const ops: PendingSyncMutation[] = [];
       if (prepared.isChunked && prepared.chunkEntries.length > 0) {
         ops.push({
@@ -2762,6 +2860,16 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           colName: EXAM_CHUNK_COLLECTION,
           entries: prepared.chunkEntries,
           label: `Potongan soal ${exam.judulUjian}`,
+          createdAt: Date.now(),
+        });
+      }
+      if (orphanedChunkIds.length > 0) {
+        ops.push({
+          opId: `op_${Date.now()}_exam_orphan_chunks`,
+          type: 'delete_batch',
+          colName: EXAM_CHUNK_COLLECTION,
+          docIds: orphanedChunkIds,
+          label: `Bersihkan potongan soal lama ${exam.judulUjian}`,
           createdAt: Date.now(),
         });
       }
@@ -3034,7 +3142,43 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
       const trimmedUser = username.trim();
       const uHash = await hashCredential(trimmedUser);
       const pHash = await hashCredential(password);
-      const found = stateRef.current.teachers.find((t) => {
+
+      let candidates = stateRef.current.teachers;
+      if (candidates.length === 0 && (typeof navigator === 'undefined' || navigator.onLine)) {
+        try {
+          const teachSnap = await withTimeout(
+            getDocsFromServer(collection(db, 'teachers')),
+            4500,
+            'Timeout muat daftar guru.'
+          );
+          if (!teachSnap.empty) {
+            candidates = teachSnap.docs.map((d) => {
+              const raw = d.data() as Record<string, unknown>;
+              const primaryMapel = String(raw.mataPelajaran || raw.mapel || 'Matematika');
+              const list = Array.isArray(raw.mataPelajaranList)
+                ? raw.mataPelajaranList.map((m) => String(m)).filter(Boolean)
+                : [primaryMapel];
+              return {
+                ...(raw as unknown as TeacherAccount),
+                id: d.id,
+                nama: String(raw.nama || ''),
+                mataPelajaran: primaryMapel,
+                mataPelajaranList: Array.from(new Set([primaryMapel, ...list])),
+                usernameHash: String(raw.usernameHash || ''),
+                usernameMasked: '••••••••',
+                passwordHash: String(raw.passwordHash || raw.passHash || ''),
+                aktif: raw.aktif !== false,
+                createdAt: String(raw.createdAt || new Date().toISOString()),
+              };
+            });
+            setState((prev) => ({ ...prev, teachers: candidates }));
+          }
+        } catch {
+          // Fallback to existing candidates
+        }
+      }
+
+      const found = candidates.find((t) => {
         if (!t.aktif) return false;
         const raw = t as unknown as Record<string, unknown>;
         const legacyUser = typeof raw.username === 'string' ? raw.username.trim() : '';
@@ -3127,6 +3271,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
     deviceId: deviceIdRef.current,
     forceSyncNow,
     reconnectNow,
+    ensureExamQuestionsLoaded,
     isReady,
     addSubject,
     updateSubject,

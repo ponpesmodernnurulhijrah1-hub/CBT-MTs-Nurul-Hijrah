@@ -588,6 +588,21 @@ app.get('/api/health', (_req, res) => {
 app.get('/api/version', sendVersionManifest);
 app.get('/version.json', sendVersionManifest);
 
+// Purge stale browser HTTP disk caches cleanly WITHOUT wiping localStorage/IndexedDB
+app.get('/api/purge-http-cache', (_req, res) => {
+  res.setHeader('Clear-Site-Data', '"cache"');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  const snap = computeVersionSnapshot();
+  res.json({
+    purged: true,
+    version: snap.version,
+    buildHash: snap.buildHash,
+    timestamp: new Date().toISOString(),
+  });
+});
+
 app.get('/api/version-stream', (req, res) => {
   if (versionSseClients.size >= MAX_SSE_CLIENTS) {
     res.status(503).json({ error: 'Terlalu banyak koneksi pemantau versi aktif.' });
@@ -1875,27 +1890,53 @@ export function injectQuery(url, queryToInject) {
     app.use((req, res, next) => {
       const p = req.path;
       if (p === '/sw.js') {
+        // In dev mode, serve a self-unregistering cleanup SW so devices stuck on old 2020/legacy SWs
+        // automatically unregister & purge stale caches instead of receiving mismatched dist/sw.js builds.
         res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, proxy-revalidate');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');
-        const builtSwPath = path.resolve(__dirname, 'dist', 'sw.js');
-        if (fs.existsSync(builtSwPath)) {
-          res.sendFile(builtSwPath);
-          return;
-        }
-        res.status(404).send('// Service Worker only active in production build');
+        res.send(`
+self.addEventListener('install', function () {
+  self.skipWaiting();
+});
+self.addEventListener('activate', function (event) {
+  event.waitUntil(
+    Promise.resolve()
+      .then(function () {
+        return caches.keys().then(function (keys) {
+          return Promise.all(
+            keys.map(function (k) {
+              return k === 'google-fonts-cache' ? Promise.resolve(false) : caches.delete(k);
+            })
+          );
+        });
+      })
+      .then(function () {
+        return self.registration.unregister();
+      })
+      .then(function () {
+        return self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      })
+      .then(function (clients) {
+        clients.forEach(function (client) {
+          client.postMessage({ type: 'FORCE_CLIENT_RELOAD' });
+        });
+      })
+  );
+});
+`);
         return;
       }
       if (p === '/manifest.webmanifest') {
         res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, proxy-revalidate');
       } else if (p === '/' || p === '/index.html') {
-        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, proxy-revalidate');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');
       } else if (p === '/dev-sw.js' || p === '/version.json') {
-        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, proxy-revalidate');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');
       }
@@ -1915,7 +1956,7 @@ export function injectQuery(url, queryToInject) {
         '/version.json',
       ]);
       app.get(['/', '/index.html'], (_req, res) => {
-        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, proxy-revalidate');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');
         res.sendFile(path.join(distPath, 'index.html'), { etag: false, lastModified: false });
@@ -1930,7 +1971,7 @@ export function injectQuery(url, queryToInject) {
             if (noStoreFiles.has(rel) || rel.endsWith('.html')) {
               res.setHeader(
                 'Cache-Control',
-                'no-store, no-cache, must-revalidate, proxy-revalidate'
+                'no-store, no-cache, must-revalidate, max-age=0, proxy-revalidate'
               );
               res.setHeader('Pragma', 'no-cache');
               res.setHeader('Expires', '0');

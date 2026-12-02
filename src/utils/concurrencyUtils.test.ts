@@ -4,9 +4,12 @@ import {
   AsyncSemaphore,
   computeJitteredRetryDelayMs,
   evaluateProctorHeartbeatDecision,
+  findOrphanedExamChunkIds,
+  partitionLiveStreamsByFreshness,
   pruneExpiredMapEntries,
   QueueFullError,
   runWithConcurrencyLimit,
+  selectStaleSyncLogIdsForPruning,
   shouldReconcileStaleSnapshotPending,
   shuffleFisherYates,
   SlidingWindowRateLimiter,
@@ -182,5 +185,50 @@ test('shouldReconcileStaleSnapshotPending only clears phantom pending writes whe
     }),
     false
   );
+});
+
+test('partitionLiveStreamsByFreshness separates active streams from expired/closed zombie docs', () => {
+  const nowMs = 1_700_000_000_000;
+  const sessions = [
+    { sessionId: 'fresh_1', updatedAt: nowMs - 60_000, status: 'aktif' },
+    { sessionId: 'grace_1', updatedAt: nowMs - 9 * 60_000, status: 'aktif' },
+    { sessionId: 'closed_stale', updatedAt: nowMs - 120_000, status: 'selesai' },
+    { sessionId: 'expired_zombie', updatedAt: nowMs - 11 * 60_000, status: 'aktif' },
+  ];
+
+  const { freshSessions, staleSessionIdsForDelete } = partitionLiveStreamsByFreshness(
+    sessions,
+    nowMs
+  );
+  assert.deepEqual(
+    freshSessions.map((s) => s.sessionId),
+    ['fresh_1']
+  );
+  assert.deepEqual(staleSessionIdsForDelete, ['closed_stale', 'expired_zombie']);
+});
+
+test('selectStaleSyncLogIdsForPruning keeps newest within maxKeep and maxAge', () => {
+  const nowMs = 1_700_000_000_000;
+  const dayMs = 24 * 60 * 60 * 1000;
+  const logs = [
+    ...Array.from({ length: 12 }, (_, idx) => ({
+      id: `recent_${idx}`,
+      timestampMs: nowMs - idx * 1000,
+    })),
+    { id: 'too_old_1', timestampMs: nowMs - 8 * dayMs },
+    { id: 'too_old_2', timestampMs: nowMs - 10 * dayMs },
+  ];
+
+  const toDelete = selectStaleSyncLogIdsForPruning(logs, 10, 7 * dayMs, nowMs);
+  assert.deepEqual(toDelete.sort(), ['recent_10', 'recent_11', 'too_old_1', 'too_old_2']);
+});
+
+test('findOrphanedExamChunkIds returns removed chunk IDs cleanly', () => {
+  assert.deepEqual(
+    findOrphanedExamChunkIds(['c1', 'c2', 'c3'], ['c2', 'c4']),
+    ['c1', 'c3']
+  );
+  assert.deepEqual(findOrphanedExamChunkIds(undefined, ['c1']), []);
+  assert.deepEqual(findOrphanedExamChunkIds(['c1', 'c2'], ['c1', 'c2']), []);
 });
 

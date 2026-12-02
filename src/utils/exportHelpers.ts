@@ -165,15 +165,24 @@ export function buildStudentExamReceiptHtml(result: ExamResult, exam?: ExamSched
     .map((ans, idx) => {
       const q = exam?.questionsSnapshot.find((item) => item.id === ans.questionId);
       const qText = q
-        ? q.pertanyaanHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120)
+        ? q.pertanyaanHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140)
         : `Soal #${idx + 1}`;
       const ansText = ans.jawaban.length > 0 ? ans.jawaban.join(', ') : '(Tidak dijawab)';
+      const statusBadge =
+        ans.tipe === 'ESAI'
+          ? 'Menunggu Koreksi Guru'
+          : ans.benar === true
+            ? 'Benar'
+            : ans.benar === false
+              ? 'Salah'
+              : '-';
       return `
         <tr>
           <td style="text-align:center;">${idx + 1}</td>
           <td>${escapeHtml(ans.tipe)}</td>
           <td>${escapeHtml(qText)}</td>
           <td style="font-weight:bold;">${escapeHtml(ansText)}</td>
+          <td style="text-align:center;">${escapeHtml(statusBadge)}</td>
         </tr>`;
     })
     .join('');
@@ -183,47 +192,103 @@ export function buildStudentExamReceiptHtml(result: ExamResult, exam?: ExamSched
     <html lang="id">
     <head>
       <meta charset="utf-8" />
-      <title>Bukti Jawaban Ujian - ${escapeHtml(result.namaSiswa)}</title>
+      <title>Simpanan Jawaban &amp; Nilai - ${escapeHtml(result.namaSiswa)}</title>
       <style>
-        body { font-family: Arial, sans-serif; padding: 28px; color: #0f172a; }
+        body { font-family: Arial, sans-serif; padding: 24px; color: #0f172a; background: #f8fafc; }
+        .card { max-width: 860px; margin: 0 auto; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 24px; }
         .kop { text-align: center; border-bottom: 3px double #065f46; padding-bottom: 12px; margin-bottom: 18px; }
         .kop h1 { margin: 0; font-size: 18px; color: #065f46; }
         .kop p { margin: 4px 0 0; font-size: 12px; color: #475569; }
+        .scores { display: table; width: 100%; border-collapse: separate; border-spacing: 8px; margin-bottom: 14px; }
+        .score-box { display: table-cell; width: 33.33%; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; padding: 10px; text-align: center; }
+        .score-label { font-size: 11px; color: #065f46; text-transform: uppercase; font-weight: bold; }
+        .score-val { font-size: 22px; font-weight: 800; color: #064e3b; margin-top: 2px; }
         .meta { display: table; width: 100%; border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px; margin-bottom: 16px; font-size: 12px; }
         .meta-row { display: table-row; }
         .meta-cell { display: table-cell; padding: 4px 8px; }
-        table { width: 100%; border-collapse: collapse; font-size: 12px; }
-        th, td { border: 1px solid #cbd5e1; padding: 7px 8px; vertical-align: top; }
-        th { background: #ecfdf5; color: #065f46; text-align: left; }
+        table.ans { width: 100%; border-collapse: collapse; font-size: 12px; }
+        table.ans th, table.ans td { border: 1px solid #cbd5e1; padding: 7px 8px; vertical-align: top; }
+        table.ans th { background: #ecfdf5; color: #065f46; text-align: left; }
         .footer { margin-top: 20px; font-size: 11px; color: #64748b; text-align: right; }
       </style>
     </head>
     <body>
-      <div class="kop">
-        <h1>BUKTI JAWABAN UJIAN - CBT MTs NURUL HIJRAH</h1>
-        <p>Dokumen Sah Pengumpulan Jawaban Ujian Digital</p>
+      <div class="card">
+        <div class="kop">
+          <h1>BUKTI JAWABAN &amp; NILAI UJIAN - CBT MTs NURUL HIJRAH</h1>
+          <p>Dokumen Cadangan Jawaban &amp; Skor Resmi Perangkat Siswa</p>
+        </div>
+        <div class="scores">
+          <div class="score-box">
+            <div class="score-label">Skor Objektif (PG)</div>
+            <div class="score-val">${result.skorPG}</div>
+          </div>
+          <div class="score-box">
+            <div class="score-label">Skor Esai</div>
+            <div class="score-val">${result.skorEsai}</div>
+          </div>
+          <div class="score-box">
+            <div class="score-label">Nilai Akhir</div>
+            <div class="score-val">${result.nilaiAkhir}</div>
+          </div>
+        </div>
+        <div class="meta">
+          <div class="meta-row"><div class="meta-cell"><strong>Nama Lengkap:</strong> ${escapeHtml(result.namaSiswa)}</div><div class="meta-cell"><strong>No. Peserta:</strong> ${escapeHtml(result.noPeserta || '-')}</div></div>
+          <div class="meta-row"><div class="meta-cell"><strong>Kelas:</strong> ${escapeHtml(result.kelas)}</div><div class="meta-cell"><strong>Mata Pelajaran:</strong> ${escapeHtml(result.mataPelajaran)}</div></div>
+          <div class="meta-row"><div class="meta-cell"><strong>Ujian:</strong> ${escapeHtml(result.judulUjian)}</div><div class="meta-cell"><strong>Status:</strong> ${result.status === 'Selesai' ? 'Selesai (Normal)' : 'Pelanggaran'}</div></div>
+          <div class="meta-row"><div class="meta-cell"><strong>Waktu Simpan:</strong> ${escapeHtml(new Date(result.waktuSubmit).toLocaleString('id-ID'))}</div><div class="meta-cell"><strong>Keluar / Peringatan:</strong> ${result.pelanggaranTab}x / ${result.peringatanWajah ?? 0}x</div></div>
+        </div>
+        <table class="ans">
+          <thead>
+            <tr>
+              <th style="width:42px;text-align:center;">No</th>
+              <th style="width:105px;">Tipe</th>
+              <th>Ringkasan Soal</th>
+              <th style="width:180px;">Jawaban Siswa</th>
+              <th style="width:110px;text-align:center;">Evaluasi</th>
+            </tr>
+          </thead>
+          <tbody>${answersRows}</tbody>
+        </table>
+        <div class="footer">ID Hasil: ${escapeHtml(result.id)} &middot; Disimpan pada ${escapeHtml(new Date().toLocaleString('id-ID'))}</div>
       </div>
-      <div class="meta">
-        <div class="meta-row"><div class="meta-cell"><strong>Nama Lengkap:</strong> ${escapeHtml(result.namaSiswa)}</div><div class="meta-cell"><strong>No. Peserta:</strong> ${escapeHtml(result.noPeserta || '-')}</div></div>
-        <div class="meta-row"><div class="meta-cell"><strong>Kelas:</strong> ${escapeHtml(result.kelas)}</div><div class="meta-cell"><strong>Mata Pelajaran:</strong> ${escapeHtml(result.mataPelajaran)}</div></div>
-        <div class="meta-row"><div class="meta-cell"><strong>Ujian:</strong> ${escapeHtml(result.judulUjian)}</div><div class="meta-cell"><strong>Status:</strong> ${result.status === 'Selesai' ? 'Selesai (Normal)' : 'Pelanggaran'}</div></div>
-        <div class="meta-row"><div class="meta-cell"><strong>Waktu Kirim:</strong> ${escapeHtml(new Date(result.waktuSubmit).toLocaleString('id-ID'))}</div><div class="meta-cell"><strong>Skor Objektif:</strong> ${result.skorPG}</div></div>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th style="width:42px;text-align:center;">No</th>
-            <th style="width:110px;">Tipe</th>
-            <th>Ringkasan Soal</th>
-            <th style="width:180px;">Jawaban Terkirim</th>
-          </tr>
-        </thead>
-        <tbody>${answersRows}</tbody>
-      </table>
-      <div class="footer">ID Hasil: ${escapeHtml(result.id)} &middot; Dicetak pada ${escapeHtml(new Date().toLocaleString('id-ID'))}</div>
     </body>
     </html>
   `;
+}
+
+export function buildStudentBackupFilename(
+  result: Pick<ExamResult, 'namaSiswa' | 'mataPelajaran' | 'waktuSubmit'>
+): string {
+  const cleanPart = (val: string, fallback: string) =>
+    (val || fallback)
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 32) || fallback;
+  const studentTag = cleanPart(result.namaSiswa, 'Siswa');
+  const mapelTag = cleanPart(result.mataPelajaran, 'Ujian');
+  const dateTag = (result.waktuSubmit || new Date().toISOString()).slice(0, 10);
+  return `Jawaban_Nilai_${studentTag}_${mapelTag}_${dateTag}.html`;
+}
+
+export function downloadStudentAnswerAndScoreBackup(
+  result: ExamResult,
+  exam?: ExamSchedule
+): string {
+  const filename = buildStudentBackupFilename(result);
+  if (typeof document === 'undefined') return filename;
+  const html = buildStudentExamReceiptHtml(result, exam);
+  const blob = new Blob([html], { type: 'text/html;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  return filename;
 }
 
 export function printStudentExamReceipt(result: ExamResult, exam?: ExamSchedule): void {

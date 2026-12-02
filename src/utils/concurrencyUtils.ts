@@ -317,3 +317,79 @@ export function shouldReconcileStaleSnapshotPending(params: {
   );
 }
 
+export const LIVE_STREAM_ACTIVE_TTL_MS = 8 * 60 * 1000;
+export const LIVE_STREAM_DELETE_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * Separates fresh active proctoring sessions from expired zombie sessions so stale
+ * documents left behind by closed/crashed student tabs can be pruned automatically.
+ */
+export function partitionLiveStreamsByFreshness<
+  T extends { sessionId: string; updatedAt?: number; status?: string }
+>(
+  sessions: readonly T[],
+  nowMs: number = Date.now(),
+  activeTtlMs: number = LIVE_STREAM_ACTIVE_TTL_MS,
+  deleteTtlMs: number = LIVE_STREAM_DELETE_TTL_MS
+): { freshSessions: T[]; staleSessionIdsForDelete: string[] } {
+  const freshSessions: T[] = [];
+  const staleSessionIdsForDelete: string[] = [];
+
+  for (const s of sessions) {
+    const updatedAt = typeof s.updatedAt === 'number' && Number.isFinite(s.updatedAt) ? s.updatedAt : 0;
+    const age = updatedAt > 0 ? Math.max(0, nowMs - updatedAt) : deleteTtlMs + 1;
+
+    if (age > deleteTtlMs || (s.status && s.status !== 'aktif' && age > 90_000)) {
+      if (s.sessionId) staleSessionIdsForDelete.push(s.sessionId);
+    } else if (age <= activeTtlMs) {
+      freshSessions.push(s);
+    }
+  }
+
+  return { freshSessions, staleSessionIdsForDelete };
+}
+
+/**
+ * Selects excess or aged Firestore sync_logs document IDs beyond retention bounds
+ * so Firestore log storage stays flat over months of operation.
+ */
+export function selectStaleSyncLogIdsForPruning<
+  T extends { id: string; timestampMs?: number }
+>(
+  logs: readonly T[],
+  maxKeep: number = 80,
+  maxAgeMs: number = 7 * 24 * 60 * 60 * 1000,
+  nowMs: number = Date.now()
+): string[] {
+  if (!Array.isArray(logs) || logs.length === 0) return [];
+  const sorted = [...logs].sort((a, b) => (b.timestampMs ?? 0) - (a.timestampMs ?? 0));
+  const safeMaxKeep = Math.max(10, Math.floor(maxKeep));
+  const toDelete: string[] = [];
+
+  sorted.forEach((entry, idx) => {
+    const ts = typeof entry.timestampMs === 'number' && Number.isFinite(entry.timestampMs) ? entry.timestampMs : 0;
+    const expiredByAge = ts > 0 && nowMs - ts > maxAgeMs;
+    if (idx >= safeMaxKeep || expiredByAge) {
+      if (entry.id) toDelete.push(entry.id);
+    }
+  });
+
+  return toDelete;
+}
+
+/**
+ * Finds chunk IDs from a previous exam snapshot that are no longer referenced after editing
+ * so orphaned blobs in `exam_question_chunks` are removed immediately.
+ */
+export function findOrphanedExamChunkIds(
+  previousChunkIds?: readonly string[] | null,
+  nextChunkIds?: readonly string[] | null
+): string[] {
+  if (!Array.isArray(previousChunkIds) || previousChunkIds.length === 0) return [];
+  const nextSet = new Set((nextChunkIds || []).map((id) => String(id)).filter(Boolean));
+  return previousChunkIds
+    .map((id) => String(id))
+    .filter((id) => Boolean(id) && !nextSet.has(id));
+}
+
+

@@ -119,6 +119,7 @@ export default function App() {
     isCheckingUpdate,
     currentVersion,
     currentBuildHash,
+    latestKnownVersion,
     diagnostics,
     refreshDiagnostics,
     checkAndApplyUpdateNow,
@@ -633,8 +634,21 @@ export default function App() {
           <span>
             {isReloading
               ? 'Memperbarui aplikasi ke versi terbaru...'
-              : 'Pembaruan aplikasi tersedia — akan diterapkan otomatis setelah ujian Anda selesai.'}
+              : isExamLocked
+                ? 'Pembaruan aplikasi tersedia — akan diterapkan otomatis setelah ujian Anda selesai.'
+                : `Pembaruan aplikasi ke v${latestKnownVersion} tersedia.`}
           </span>
+          {!isExamLocked && !isReloading && (
+            <button
+              type="button"
+              data-testid="banner-force-update-btn"
+              disabled={isCheckingUpdate}
+              onClick={() => void checkAndApplyUpdateNow(true)}
+              className="btn-press rounded-lg bg-white px-2.5 py-0.5 text-[11px] font-bold text-emerald-900 hover:bg-emerald-50 disabled:opacity-60 whitespace-nowrap"
+            >
+              Perbarui Sekarang
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setDiagModalOpen(true)}
@@ -762,6 +776,7 @@ export default function App() {
               }}
               onUpsertLiveStream={store.upsertLiveStream}
               onDeleteLiveStream={store.deleteLiveStream}
+              onEnsureExamQuestions={store.ensureExamQuestionsLoaded}
               onOpenQRInstall={() => setQrModalOpen(true)}
               onProctorWarning={(detail, kind) => emitPetActivity('proctor_warning', detail, kind)}
               externalPrefill={studentPrefill}

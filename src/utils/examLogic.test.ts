@@ -12,8 +12,11 @@ import {
   createExamWithSnapshot,
   evaluateAppExitStrike,
   findDuplicateActiveToken,
+  parseValidStudentExamDraft,
   recalculateResultWithEssayScore,
+  serializeStudentExamDraft,
   shouldDebounceAppExit,
+  type StudentExamDraft,
 } from './examLogic';
 import { hashCredential } from './crypto';
 import type { Question } from '../types/cbt';
@@ -351,5 +354,69 @@ test('buildExamResultPayload preserves noPeserta and peringatanWajah accurately'
   });
   assert.equal(res.noPeserta, '01-0042');
   assert.equal(res.peringatanWajah, 2);
+});
+
+test('serializeStudentExamDraft and parseValidStudentExamDraft validate identity, expiry, and malformed JSON', () => {
+  const nowMs = 1_700_000_000_000;
+  const draft: StudentExamDraft = {
+    examId: 'ex_100',
+    namaSiswa: 'Aisyah Putri',
+    noPeserta: '08-0011',
+    kelas: 'VIII B',
+    questionOrderIds: ['q1', 'q2'],
+    answersMap: { q1: ['B'] },
+    doubtfulMap: { q2: true },
+    deadlineMs: nowMs + 120_000,
+    tabViolations: 1,
+    faceWarnings: 0,
+    pendingResultId: 'res_draft_1',
+    updatedAt: nowMs,
+  };
+
+  const json = serializeStudentExamDraft(draft);
+
+  // Matching identity (case- and whitespace-insensitive) + valid deadline
+  const valid = parseValidStudentExamDraft(json, {
+    examId: 'ex_100',
+    namaSiswa: '  aisyah putri ',
+    kelas: ' viii b',
+    nowMs,
+  });
+  assert.ok(valid);
+  assert.deepEqual(valid.answersMap, { q1: ['B'] });
+  assert.equal(valid.pendingResultId, 'res_draft_1');
+
+  // Wrong student identity returns null
+  assert.equal(
+    parseValidStudentExamDraft(json, {
+      examId: 'ex_100',
+      namaSiswa: 'Budi',
+      kelas: 'VIII B',
+      nowMs,
+    }),
+    null
+  );
+
+  // Expired or near-expired deadline returns null
+  assert.equal(
+    parseValidStudentExamDraft(json, {
+      examId: 'ex_100',
+      namaSiswa: 'Aisyah Putri',
+      kelas: 'VIII B',
+      nowMs: draft.deadlineMs - 4000,
+    }),
+    null
+  );
+
+  // Corrupted JSON safely returns null
+  assert.equal(
+    parseValidStudentExamDraft('{not-valid-json', {
+      examId: 'ex_100',
+      namaSiswa: 'Aisyah Putri',
+      kelas: 'VIII B',
+      nowMs,
+    }),
+    null
+  );
 });
 

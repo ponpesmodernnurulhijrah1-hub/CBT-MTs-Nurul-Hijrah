@@ -315,8 +315,12 @@ export function useAppUpdater(
             window.sessionStorage.removeItem(k);
           }
         }
-        if (targetVersion) {
-          window.localStorage.setItem(APP_VERSION_STORAGE_KEY, targetVersion);
+        // Never stamp targetVersion/targetBuild into localStorage before the reload completes;
+        // remove them so the incoming new HTML bundle writes its real compile-time version.
+        window.localStorage.removeItem(APP_VERSION_STORAGE_KEY);
+        window.localStorage.removeItem(APP_BUILD_HASH_STORAGE_KEY);
+
+        if (targetVersion && !target?.forceUniqueToken) {
           window.sessionStorage.setItem(RELOADED_VERSION_STORAGE_KEY, targetVersion);
           const attemptKey = targetBuild ? `${targetVersion}:${targetBuild}` : targetVersion;
           const prevAttempts = readReloadAttempts();
@@ -326,9 +330,12 @@ export function useAppUpdater(
             RELOAD_ATTEMPTS_STORAGE_KEY,
             JSON.stringify({ version: attemptKey, count: nextCount, atMs: Date.now() })
           );
+        } else if (target?.forceUniqueToken) {
+          window.sessionStorage.removeItem(RELOADED_VERSION_STORAGE_KEY);
+          window.sessionStorage.removeItem(RELOADED_BUILD_STORAGE_KEY);
+          window.sessionStorage.removeItem(RELOAD_ATTEMPTS_STORAGE_KEY);
         }
-        if (targetBuild) {
-          window.localStorage.setItem(APP_BUILD_HASH_STORAGE_KEY, targetBuild);
+        if (targetBuild && !target?.forceUniqueToken) {
           window.sessionStorage.setItem(RELOADED_BUILD_STORAGE_KEY, targetBuild);
         }
         if (!targetVersion && !targetBuild) {
@@ -346,13 +353,31 @@ export function useAppUpdater(
       const cacheKey = target?.forceUniqueToken
         ? `${baseKey}-${Date.now().toString(36)}`
         : baseKey;
+      const bustUrl = buildCacheBustUrl(window.location.href, cacheKey);
 
-      clearAllStaleAppCaches(shouldUnregisterSw, Boolean(target?.forceUniqueToken)).finally(() => {
+      const purgeAndWarm = async () => {
+        await Promise.all([
+          clearAllStaleAppCaches(shouldUnregisterSw, Boolean(target?.forceUniqueToken)),
+          fetchWithTimeout(
+            `/api/purge-http-cache?_cb=${Date.now()}`,
+            { cache: 'no-store', credentials: 'same-origin' },
+            1100
+          ).catch(() => null),
+        ]);
+        if (shouldUnregisterSw) {
+          await fetchWithTimeout(
+            bustUrl,
+            { cache: 'reload', credentials: 'same-origin' },
+            1400
+          ).catch(() => null);
+        }
+      };
+
+      void purgeAndWarm().finally(() => {
         if (reloadTimerRef.current !== null) window.clearTimeout(reloadTimerRef.current);
         reloadTimerRef.current = window.setTimeout(() => {
           reloadTimerRef.current = null;
           if (shouldUnregisterSw) {
-            const bustUrl = buildCacheBustUrl(window.location.href, cacheKey);
             window.location.replace(bustUrl);
           } else {
             window.location.reload();
@@ -854,6 +879,23 @@ export function useAppUpdater(
         setUpdateAvailable(true);
         return 'deferred';
       }
+      if (forceRefreshEvenIfSameVersion) {
+        hasTriggeredRef.current = false;
+        try {
+          for (let i = window.sessionStorage.length - 1; i >= 0; i--) {
+            const k = window.sessionStorage.key(i);
+            if (k && (k.startsWith('cbt_preboot_reload_') || k.startsWith('cbt_sw_heartbeat_reloaded_'))) {
+              window.sessionStorage.removeItem(k);
+            }
+          }
+          window.sessionStorage.removeItem(RELOADED_VERSION_STORAGE_KEY);
+          window.sessionStorage.removeItem(RELOADED_BUILD_STORAGE_KEY);
+          window.sessionStorage.removeItem(RELOAD_ATTEMPTS_STORAGE_KEY);
+          window.sessionStorage.removeItem(SW_RELOAD_TIMESTAMP_KEY);
+        } catch {
+          // Ignore
+        }
+      }
       setIsCheckingUpdate(true);
       try {
         if ('serviceWorker' in navigator) {
@@ -861,6 +903,8 @@ export function useAppUpdater(
           await Promise.all(regs.map((r) => r.update().catch(() => {})));
         }
 
+        const remoteVer = (remotePulseVersion || '').trim();
+        const remoteHash = (remotePulseBuildHash || '').trim();
         const manifest = await fetchServerVersionManifest();
         if (manifest) {
           const data = manifest.payload;
@@ -876,7 +920,6 @@ export function useAppUpdater(
             error: null,
           });
 
-          const remoteVer = (remotePulseVersion || '').trim();
           const targetVer =
             remoteVer && isNewerAppVersion(remoteVer, serverVer || APP_VERSION)
               ? remoteVer
@@ -890,15 +933,19 @@ export function useAppUpdater(
           if (hasVersionDiff || hasHashDiff || forceRefreshEvenIfSameVersion) {
             triggerSmoothReload({
               version: targetVer || APP_VERSION,
-              buildHash: serverHash || undefined,
+              buildHash: serverHash || remoteHash || undefined,
               forceCacheBreak: true,
               forceUniqueToken: forceRefreshEvenIfSameVersion,
             });
             return 'updated';
           }
-        } else if (forceRefreshEvenIfSameVersion) {
+        } else if (
+          forceRefreshEvenIfSameVersion ||
+          (remoteVer && isNewerAppVersion(remoteVer, APP_VERSION))
+        ) {
           triggerSmoothReload({
-            version: APP_VERSION,
+            version: remoteVer || APP_VERSION,
+            buildHash: remoteHash || undefined,
             forceCacheBreak: true,
             forceUniqueToken: true,
           });
@@ -909,7 +956,7 @@ export function useAppUpdater(
         setIsCheckingUpdate(false);
       }
     },
-    [remotePulseVersion, triggerSmoothReload]
+    [remotePulseVersion, remotePulseBuildHash, triggerSmoothReload]
   );
 
   // Explicit force-reset button in diagnostics UI: clears ALL reload retry guards + all caches + SW + reloads live
@@ -944,12 +991,18 @@ export function useAppUpdater(
     hasTriggeredRef.current = false;
     setIsCheckingUpdate(false);
     triggerSmoothReload({
-      version: freshVer || serverManifest.version || APP_VERSION,
-      buildHash: freshHash || serverManifest.buildHash || String(Date.now()),
+      version: freshVer || remotePulseVersion || serverManifest.version || APP_VERSION,
+      buildHash: freshHash || remotePulseBuildHash || serverManifest.buildHash || String(Date.now()),
       forceCacheBreak: true,
       forceUniqueToken: true,
     });
-  }, [serverManifest.buildHash, serverManifest.version, triggerSmoothReload]);
+  }, [
+    remotePulseVersion,
+    remotePulseBuildHash,
+    serverManifest.buildHash,
+    serverManifest.version,
+    triggerSmoothReload,
+  ]);
 
   const diagnosis = useMemo(
     () =>

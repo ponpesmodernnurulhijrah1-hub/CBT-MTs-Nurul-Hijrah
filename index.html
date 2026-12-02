@@ -95,19 +95,35 @@
         }
 
         function hardReloadOnce(targetVersion, targetHash) {
-          var guardKey = 'cbt_preboot_reload_' + (targetVersion || '') + '_' + (targetHash || '');
+          var targetSig = (targetVersion || '') + '_' + (targetHash || '');
+          var attemptKey = 'cbt_preboot_reload_attempts_v2';
+          var now = Date.now();
+          var prev = null;
           try {
-            if (sessionStorage.getItem(guardKey)) return;
-            sessionStorage.setItem(guardKey, '1');
+            prev = JSON.parse(sessionStorage.getItem(attemptKey) || 'null');
           } catch (e) {}
-          var cacheKey = targetHash || targetVersion || String(Date.now());
+          var count = prev && prev.sig === targetSig ? Number(prev.count || 0) : 0;
+          var lastAt = prev && prev.sig === targetSig ? Number(prev.atMs || 0) : 0;
+          if (count >= 3 || (lastAt > 0 && now - lastAt < 2500)) {
+            return;
+          }
+          try {
+            sessionStorage.setItem(
+              attemptKey,
+              JSON.stringify({ sig: targetSig, count: count + 1, atMs: now })
+            );
+          } catch (e) {}
+
+          var cacheKey = (targetHash || targetVersion || 'v') + '-' + now.toString(36);
           try {
             var nextUrl = new URL(window.location.href);
-            if (nextUrl.searchParams.get('_pwa_v') !== cacheKey) {
-              nextUrl.searchParams.set('_pwa_v', cacheKey);
-              window.location.replace(nextUrl.toString());
-              return;
-            }
+            nextUrl.searchParams.set('_pwa_v', cacheKey);
+            fetch(nextUrl.toString(), { cache: 'reload', credentials: 'same-origin' })
+              .catch(function () {})
+              .finally(function () {
+                window.location.replace(nextUrl.toString());
+              });
+            return;
           } catch (e) {}
           try {
             window.location.reload(true);
@@ -118,15 +134,30 @@
 
         function purgeAndReload(nextVersion, nextHash) {
           clearLegacyStorage();
+          // Do NOT prematurely stamp VERSION_KEY/HASH_KEY with target values before reload succeeds;
+          // only clear old markers so the newly loaded HTML bundle stamps itself cleanly on boot.
           try {
-            if (nextVersion) localStorage.setItem(VERSION_KEY, nextVersion);
-            if (nextHash) localStorage.setItem(HASH_KEY, nextHash);
+            localStorage.removeItem(VERSION_KEY);
+            localStorage.removeItem(HASH_KEY);
           } catch (e) {}
-          return Promise.all([unregisterAllServiceWorkers(), deleteAllCacheStorage()]).finally(
-            function () {
-              hardReloadOnce(nextVersion, nextHash);
-            }
-          );
+          var httpPurge = Promise.race([
+            fetch('/api/purge-http-cache?_cb=' + Date.now(), {
+              cache: 'no-store',
+              credentials: 'same-origin',
+            }).catch(function () {
+              return null;
+            }),
+            new Promise(function (resolve) {
+              setTimeout(resolve, 900);
+            }),
+          ]);
+          return Promise.all([
+            unregisterAllServiceWorkers(),
+            deleteAllCacheStorage(),
+            httpPurge,
+          ]).finally(function () {
+            hardReloadOnce(nextVersion, nextHash);
+          });
         }
 
         if (isStamped) {
@@ -152,7 +183,7 @@
 
           var isVersionMismatch = Boolean(savedVersion && savedVersion !== CURRENT_VERSION);
           var isHashMismatch = Boolean(savedHash && savedHash !== CURRENT_HASH);
-          var isLegacySchema = savedSchema > 0 && savedSchema < 8;
+          var isLegacySchema = savedSchema > 0 && savedSchema < 9;
 
           if (isVersionMismatch || isHashMismatch || isLegacySchema || hasLegacyKeys) {
             purgeAndReload(CURRENT_VERSION, CURRENT_HASH);

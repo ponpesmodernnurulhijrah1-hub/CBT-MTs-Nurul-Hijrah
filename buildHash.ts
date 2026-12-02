@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 export function readSourceAppVersion(rootDir: string): string {
   try {
@@ -13,7 +13,7 @@ export function readSourceAppVersion(rootDir: string): string {
   } catch {
     // Fallback below
   }
-  return '2026.12.01-v25';
+  return '2026.12.02-v26';
 }
 
 export function readSourceAppSchemaVersion(rootDir: string): number {

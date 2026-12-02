@@ -495,7 +495,7 @@ import type {
   UserRole,
 } from '../types/cbt';
 
-export const MAX_SYNC_LOGS = 120;
+export const MAX_SYNC_LOGS = 80;
 
 export function inferSyncMetadataFromLabel(
   label: string,
