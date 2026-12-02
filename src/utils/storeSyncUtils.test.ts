@@ -521,10 +521,10 @@ test('prepareExamScheduleForFirestore & reassembleExamScheduleFromChunks round-t
     ...smallExam,
     id: 'ex_heavy',
     judulUjian: 'Ujian Bergambar Berat',
-    questionsSnapshot: [makeQ('qh1', 400), makeQ('qh2', 400), makeQ('qh3', 400)],
+    questionsSnapshot: [makeQ('qh1', 6_000), makeQ('qh2', 6_000), makeQ('qh3', 6_000)],
   };
 
-  const chunkedPrepared = prepareExamScheduleForFirestore(heavyExam, 600, 500);
+  const chunkedPrepared = prepareExamScheduleForFirestore(heavyExam, 5_000, 10_000);
   assert.equal(chunkedPrepared.isChunked, true);
   assert.ok(chunkedPrepared.chunkEntries.length >= 2);
   assert.deepEqual(chunkedPrepared.examDoc.questionsSnapshot, []);
@@ -558,6 +558,7 @@ test('prepareExamResultForSync strips undefined fields and bounds violationHisto
     peringatanWajah: 0,
     jawabanDetail: [],
     violationHistory: Array.from({ length: 75 }, (_, i) => ({
+      id: `v_${i + 1}`,
       strikeNumber: i + 1,
       timestamp: '2026-01-01T01:00:00Z',
       timestampMs: 1000 + i,
