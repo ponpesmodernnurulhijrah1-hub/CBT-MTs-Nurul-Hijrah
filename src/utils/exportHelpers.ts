@@ -1,6 +1,7 @@
 import type { ExamResult, ExamSchedule, TeacherAccount } from '../types/cbt';
 import { getViolationHistoryForResult } from './violationTracker';
 import { getTeacherSubjects } from './storeSyncUtils';
+import { extractPlainTextFromHtml, formatRichOptionOrAnswerHtml } from './richMediaHelpers';
 
 export async function exportExamResultsToExcel(
   results: ExamResult[],
@@ -165,9 +166,14 @@ export function buildStudentExamReceiptHtml(result: ExamResult, exam?: ExamSched
     .map((ans, idx) => {
       const q = exam?.questionsSnapshot.find((item) => item.id === ans.questionId);
       const qText = q
-        ? q.pertanyaanHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140)
+        ? extractPlainTextFromHtml(q.pertanyaanHtml).slice(0, 140) || `Soal #${idx + 1}`
         : `Soal #${idx + 1}`;
-      const ansText = ans.jawaban.length > 0 ? ans.jawaban.join(', ') : '(Tidak dijawab)';
+      const ansCellHtml =
+        ans.jawaban.length === 0
+          ? '<span style="color:#64748b;">(Tidak dijawab)</span>'
+          : ans.tipe === 'ESAI'
+            ? `<div class="rich-cell">${formatRichOptionOrAnswerHtml(ans.jawaban.join('\n'))}</div>`
+            : `<span style="font-weight:bold;">${escapeHtml(ans.jawaban.join(', '))}</span>`;
       const statusBadge =
         ans.tipe === 'ESAI'
           ? 'Menunggu Koreksi Guru'
@@ -181,7 +187,7 @@ export function buildStudentExamReceiptHtml(result: ExamResult, exam?: ExamSched
           <td style="text-align:center;">${idx + 1}</td>
           <td>${escapeHtml(ans.tipe)}</td>
           <td>${escapeHtml(qText)}</td>
-          <td style="font-weight:bold;">${escapeHtml(ansText)}</td>
+          <td>${ansCellHtml}</td>
           <td style="text-align:center;">${escapeHtml(statusBadge)}</td>
         </tr>`;
     })
@@ -209,6 +215,10 @@ export function buildStudentExamReceiptHtml(result: ExamResult, exam?: ExamSched
         table.ans { width: 100%; border-collapse: collapse; font-size: 12px; }
         table.ans th, table.ans td { border: 1px solid #cbd5e1; padding: 7px 8px; vertical-align: top; }
         table.ans th { background: #ecfdf5; color: #065f46; text-align: left; }
+        .rich-cell table { width: 100%; border-collapse: collapse; margin: 4px 0; font-size: 11px; }
+        .rich-cell th, .rich-cell td { border: 1px solid #94a3b8; padding: 4px 6px; }
+        .rich-cell th { background: #f1f5f9; color: #0f172a; }
+        .rich-cell img { max-width: 100%; max-height: 160px; height: auto; border-radius: 6px; display: block; margin: 4px 0; }
         .footer { margin-top: 20px; font-size: 11px; color: #64748b; text-align: right; }
       </style>
     </head>

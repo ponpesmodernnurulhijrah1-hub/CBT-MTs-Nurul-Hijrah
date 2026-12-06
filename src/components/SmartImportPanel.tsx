@@ -16,6 +16,8 @@ import {
   Download,
   AlertTriangle,
   XCircle,
+  Edit3,
+  Check,
 } from 'lucide-react';
 import type { Question, QuestionType } from '../types/cbt';
 import {
@@ -53,6 +55,11 @@ import {
   generateQuestionsWithGemini,
 } from '../utils/connectionUtils';
 import { localVerifyAndFixDrafts } from '../utils/questionAnalysis';
+import {
+  formatRichOptionOrAnswerHtml,
+  sanitizeRichHtmlForStorage,
+} from '../utils/richMediaHelpers';
+import { RichContentEditor } from './RichContentEditor';
 
 interface SmartImportPanelProps {
   subjects: string[];
@@ -349,6 +356,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<ParsedQuestionDraft[]>([]);
+  const [editingDraftIdx, setEditingDraftIdx] = useState<number | null>(null);
   const [validationReport, setValidationReport] = useState<ImportValidationReport | null>(null);
   const skipNextLiveValidationRef = useRef(false);
 
@@ -1016,6 +1024,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
 
       const countSaved = drafts.length;
       setDrafts([]);
+      setEditingDraftIdx(null);
       setRawHtmlContent('');
       setAttachedImages([]);
       setFileName(null);
@@ -1750,7 +1759,33 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => setDrafts((prev) => prev.filter((_, i) => i !== idx))}
+                      onClick={() => setEditingDraftIdx(editingDraftIdx === idx ? null : idx)}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold transition-colors ${
+                        editingDraftIdx === idx
+                          ? 'bg-emerald-700 text-white'
+                          : 'bg-white/60 text-slate-700 hover:bg-white'
+                      }`}
+                    >
+                      {editingDraftIdx === idx ? (
+                        <>
+                          <Check className="h-3.5 w-3.5" />
+                          <span>Selesai Edit</span>
+                        </>
+                      ) : (
+                        <>
+                          <Edit3 className="h-3.5 w-3.5" />
+                          <span>Edit Tabel/Gambar</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDrafts((prev) => prev.filter((_, i) => i !== idx));
+                        setEditingDraftIdx((prev) =>
+                          prev === null ? null : prev === idx ? null : prev > idx ? prev - 1 : prev
+                        );
+                      }}
                       className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:underline"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -1759,27 +1794,114 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
                   </div>
                 </div>
 
-                <div
-                  dir="auto"
-                  className="rich-question-content text-sm text-slate-900"
-                  dangerouslySetInnerHTML={{ __html: d.pertanyaanHtml }}
-                />
+                {editingDraftIdx === idx ? (
+                  <div className="space-y-3 rounded-2xl border border-emerald-200/70 bg-white/45 p-3">
+                    <RichContentEditor
+                      label={`Teks Pertanyaan #${idx + 1} (Tabel & Gambar)`}
+                      value={d.pertanyaanHtml}
+                      onChange={(html) => {
+                        const next = [...drafts];
+                        next[idx] = { ...d, pertanyaanHtml: html };
+                        setDrafts(next);
+                      }}
+                      variant="question"
+                      minHeightClass="min-h-[110px]"
+                      maxHeightClass="max-h-[260px]"
+                    />
 
-                {d.opsi.length > 0 && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                    {d.opsi.map((o, oi) => (
-                      <div
-                        key={oi}
-                        dir="auto"
-                        className="glass-subtle rounded-xl px-3 py-2 text-slate-800"
-                      >
-                        <strong className="font-mono-tabular text-slate-900">
-                          {d.tipe === 'BENAR_SALAH' ? '' : `${getOptionLetter(oi)}. `}
-                        </strong>
-                        <span dir="auto">{o}</span>
+                    {(d.tipe === 'PG' || d.tipe === 'PG_KOMPLEKS') && (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold text-slate-700">
+                            Opsi Jawaban (Mendukung Tabel &amp; Gambar)
+                          </span>
+                          {d.opsi.length < 5 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next = [...drafts];
+                                next[idx] = { ...d, opsi: [...d.opsi, ''] };
+                                setDrafts(next);
+                              }}
+                              className="text-xs font-semibold text-emerald-700 hover:underline"
+                            >
+                              + Tambah Opsi
+                            </button>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          {d.opsi.map((optVal, oi) => (
+                            <div key={oi} className="rounded-xl border border-white/65 bg-white/55 p-2 space-y-1">
+                              <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
+                                <span>Opsi {getOptionLetter(oi)}</span>
+                                {d.opsi.length > 2 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const next = [...drafts];
+                                      next[idx] = {
+                                        ...d,
+                                        opsi: d.opsi.filter((_, k) => k !== oi),
+                                      };
+                                      setDrafts(next);
+                                    }}
+                                    className="text-red-600 hover:underline"
+                                  >
+                                    Hapus
+                                  </button>
+                                )}
+                              </div>
+                              <RichContentEditor
+                                value={optVal}
+                                onChange={(optHtml) => {
+                                  const next = [...drafts];
+                                  const nextOpsi = [...d.opsi];
+                                  nextOpsi[oi] = optHtml;
+                                  next[idx] = { ...d, opsi: nextOpsi };
+                                  setDrafts(next);
+                                }}
+                                variant="compact"
+                                placeholder={`Isi opsi ${getOptionLetter(oi)}, tabel, atau gambar...`}
+                                minHeightClass="min-h-[48px]"
+                                maxHeightClass="max-h-[160px]"
+                              />
+                            </div>
+                          ))}
+                        </div>
                       </div>
-                    ))}
+                    )}
                   </div>
+                ) : (
+                  <>
+                    <div
+                      dir="auto"
+                      className="rich-question-content text-sm text-slate-900"
+                      dangerouslySetInnerHTML={{
+                        __html: sanitizeRichHtmlForStorage(d.pertanyaanHtml) || d.pertanyaanHtml,
+                      }}
+                    />
+
+                    {d.opsi.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                        {d.opsi.map((o, oi) => (
+                          <div
+                            key={oi}
+                            dir="auto"
+                            className="glass-subtle flex items-start gap-2 rounded-xl px-3 py-2 text-slate-800"
+                          >
+                            <strong className="font-mono-tabular text-slate-900 pt-0.5 shrink-0">
+                              {d.tipe === 'BENAR_SALAH' ? '' : `${getOptionLetter(oi)}.`}
+                            </strong>
+                            <div
+                              dir="auto"
+                              className="rich-question-content rich-option-content flex-1 min-w-0"
+                              dangerouslySetInnerHTML={{ __html: formatRichOptionOrAnswerHtml(o) }}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/50 pt-2.5 text-xs">

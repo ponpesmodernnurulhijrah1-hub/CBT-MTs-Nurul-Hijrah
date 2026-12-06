@@ -70,6 +70,12 @@ import { useActiveMotionFlag, useLiquidMorphPill, useQuestionSlideDirection } fr
 import { evaluateProctorHeartbeatDecision, shuffleFisherYates } from '../utils/concurrencyUtils';
 import { withTimeout } from '../utils/connectionUtils';
 import type { ProctorAlertKind } from '../utils/virtualPetUtils';
+import {
+  formatRichOptionOrAnswerHtml,
+  hasRichMediaOrText,
+  sanitizeRichHtmlForStorage,
+} from '../utils/richMediaHelpers';
+import { RichContentEditor } from './RichContentEditor';
 
 interface StudentPortalProps {
   classes: ClassItem[];
@@ -192,7 +198,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
     stage === 'exam' ? navFilter : null,
     `${examQuestions.length}-${navFilter}`
   );
-  const hasValidAnswer = (vals?: string[]) => Boolean(vals?.some((v) => v.trim().length > 0));
+  const hasValidAnswer = (vals?: string[]) => Boolean(vals?.some((v) => hasRichMediaOrText(v)));
   const isCurrentInFilteredGrid =
     stage === 'exam' &&
     examQuestions[currentIdx] !== undefined &&
@@ -2224,7 +2230,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                         ? 'text-lg'
                         : 'text-base'
                   }`}
-                  dangerouslySetInnerHTML={{ __html: currentQ.pertanyaanHtml }}
+                  dangerouslySetInnerHTML={{
+                    __html:
+                      sanitizeRichHtmlForStorage(currentQ.pertanyaanHtml) ||
+                      currentQ.pertanyaanHtml,
+                  }}
                 />
 
                 {/* Interactive Glass Answer Option Cards */}
@@ -2264,27 +2274,30 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                               {value}
                             </span>
                           )}
-                          <span className="flex-1 pt-0.5 text-slate-950">{optText}</span>
+                          <div
+                            dir="auto"
+                            className="rich-question-content rich-option-content flex-1 min-w-0 pt-0.5 text-slate-950"
+                            dangerouslySetInnerHTML={{ __html: formatRichOptionOrAnswerHtml(optText) }}
+                          />
                           {selected && <Check className="h-4 w-4 text-emerald-700 shrink-0 mt-0.5" />}
                         </label>
                       );
                     })}
 
                   {currentQ.tipe === 'ESAI' && (
-                    <div>
-                      <label
-                        htmlFor={`essay-${currentQ.id}`}
-                        className="block text-xs font-semibold text-slate-700 mb-1.5"
-                      >
-                        Jawaban Uraian Anda:
-                      </label>
-                      <textarea
+                    <div className="select-text">
+                      <RichContentEditor
                         id={`essay-${currentQ.id}`}
-                        rows={6}
+                        testId="student-essay-editor"
+                        label="Jawaban Uraian Anda (Mendukung Teks, Tabel & Gambar):"
                         value={(answersMap[currentQ.id] || [''])[0]}
-                        onChange={(e) => setAnswerForQuestion(currentQ, e.target.value)}
-                        placeholder="Ketik jawaban esai secara jelas dan lengkap di sini..."
-                        className="glass-input w-full rounded-2xl p-3.5 text-sm text-slate-900"
+                        onChange={(html) => setAnswerForQuestion(currentQ, html)}
+                        variant="question"
+                        placeholder="Ketik jawaban esai secara jelas, atau sisipkan tabel dan gambar di sini..."
+                        minHeightClass="min-h-[160px]"
+                        maxHeightClass="max-h-[340px]"
+                        imageMaxDim={900}
+                        imageMaxDataUrlLength={140_000}
                       />
                     </div>
                   )}

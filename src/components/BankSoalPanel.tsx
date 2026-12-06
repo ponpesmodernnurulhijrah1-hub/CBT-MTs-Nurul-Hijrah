@@ -5,8 +5,6 @@ import {
   Edit3,
   PlayCircle,
   AlertTriangle,
-  Table as TableIcon,
-  Image as ImageIcon,
   X,
   Check,
   Loader2,
@@ -20,6 +18,14 @@ import {
   downloadQuestionTemplateCsv,
   downloadQuestionTemplateDocx,
 } from '../utils/questionTemplates';
+import {
+  compressHtmlEmbeddedImagesBrowser,
+  extractPlainTextFromHtml,
+  formatRichOptionOrAnswerHtml,
+  hasRichMediaOrText,
+  sanitizeRichHtmlForStorage,
+} from '../utils/richMediaHelpers';
+import { RichContentEditor } from './RichContentEditor';
 
 interface BankSoalPanelProps {
   questions: Question[];
@@ -114,7 +120,7 @@ const QuestionCard = memo<QuestionCardProps>(
 
       <div
         className="rich-question-content mt-3 text-sm text-slate-800"
-        dangerouslySetInnerHTML={{ __html: q.pertanyaanHtml }}
+        dangerouslySetInnerHTML={{ __html: sanitizeRichHtmlForStorage(q.pertanyaanHtml) || q.pertanyaanHtml }}
       />
 
       {q.opsi.length > 0 && (
@@ -125,17 +131,21 @@ const QuestionCard = memo<QuestionCardProps>(
             return (
               <div
                 key={oIdx}
-                className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-xs backdrop-blur-sm ${
+                className={`flex items-start gap-2 rounded-xl border px-3 py-2 text-xs backdrop-blur-sm ${
                   isKey
                     ? 'border-emerald-400/60 bg-emerald-500/15 font-semibold text-emerald-950'
                     : 'border-white/55 bg-white/40 text-slate-700'
                 }`}
               >
-                <span className="font-mono-tabular font-bold">
+                <span className="font-mono-tabular font-bold pt-0.5 shrink-0">
                   {q.tipe === 'BENAR_SALAH' ? '' : `${letter}.`}
                 </span>
-                <span className="flex-1">{opt}</span>
-                {isKey && <Check className="h-3.5 w-3.5 text-emerald-700 shrink-0" />}
+                <div
+                  dir="auto"
+                  className="rich-question-content rich-option-content flex-1 min-w-0"
+                  dangerouslySetInnerHTML={{ __html: formatRichOptionOrAnswerHtml(opt) }}
+                />
+                {isKey && <Check className="h-3.5 w-3.5 text-emerald-700 shrink-0 mt-0.5" />}
               </div>
             );
           })}
@@ -143,9 +153,14 @@ const QuestionCard = memo<QuestionCardProps>(
       )}
 
       {q.tipe === 'ESAI' && q.kunciJawaban[0] && (
-        <p className="glass-subtle mt-2.5 rounded-xl px-3 py-2 text-xs text-slate-700">
-          <strong>Pedoman Kunci Esai:</strong> {q.kunciJawaban[0]}
-        </p>
+        <div className="glass-subtle mt-2.5 rounded-xl px-3 py-2 text-xs text-slate-700">
+          <strong className="block mb-1">Pedoman Kunci Esai:</strong>
+          <div
+            dir="auto"
+            className="rich-question-content rich-option-content"
+            dangerouslySetInnerHTML={{ __html: formatRichOptionOrAnswerHtml(q.kunciJawaban[0]) }}
+          />
+        </div>
       )}
     </div>
   )
@@ -191,8 +206,9 @@ export const BankSoalPanel: React.FC<BankSoalPanelProps> = ({
     return subjectQuestions.filter((q) => {
       if (typeFilter !== 'ALL' && q.tipe !== typeFilter) return false;
       if (query) {
-        const plain = q.pertanyaanHtml.replace(/<[^>]+>/g, ' ').toLowerCase();
-        if (!plain.includes(query)) return false;
+        const plainStem = extractPlainTextFromHtml(q.pertanyaanHtml).toLowerCase();
+        const plainOpts = q.opsi.map((o) => extractPlainTextFromHtml(o).toLowerCase()).join(' ');
+        if (!plainStem.includes(query) && !plainOpts.includes(query)) return false;
       }
       return true;
     });
@@ -233,17 +249,7 @@ export const BankSoalPanel: React.FC<BankSoalPanelProps> = ({
   const [editorError, setEditorError] = useState<string | null>(null);
   const [savingQuestion, setSavingQuestion] = useState(false);
 
-  const richRef = useRef<HTMLDivElement | null>(null);
-  const editorSyncTimerRef = useRef<number | null>(null);
   const deletingIdsRef = useRef<Set<string>>(new Set());
-
-  useEffect(() => {
-    return () => {
-      if (editorSyncTimerRef.current !== null) {
-        window.clearTimeout(editorSyncTimerRef.current);
-      }
-    };
-  }, []);
 
   const openCreateModal = useCallback(() => {
     setEditingId(null);
@@ -254,11 +260,6 @@ export const BankSoalPanel: React.FC<BankSoalPanelProps> = ({
     setBobot(10);
     setEditorError(null);
     setShowEditor(true);
-    if (editorSyncTimerRef.current !== null) window.clearTimeout(editorSyncTimerRef.current);
-    editorSyncTimerRef.current = window.setTimeout(() => {
-      editorSyncTimerRef.current = null;
-      if (richRef.current) richRef.current.innerHTML = '';
-    }, 20);
   }, []);
 
   useEffect(() => {
@@ -276,11 +277,6 @@ export const BankSoalPanel: React.FC<BankSoalPanelProps> = ({
     setBobot(q.bobot || 10);
     setEditorError(null);
     setShowEditor(true);
-    if (editorSyncTimerRef.current !== null) window.clearTimeout(editorSyncTimerRef.current);
-    editorSyncTimerRef.current = window.setTimeout(() => {
-      editorSyncTimerRef.current = null;
-      if (richRef.current) richRef.current.innerHTML = q.pertanyaanHtml;
-    }, 20);
   }, []);
 
   const handleToggleSelect = useCallback((id: string) => {
@@ -359,61 +355,36 @@ export const BankSoalPanel: React.FC<BankSoalPanelProps> = ({
     }
   };
 
-  const insertSampleTable = () => {
-    const tableHtml =
-      '<table><thead><tr><th>Kolom 1</th><th>Kolom 2</th></tr></thead><tbody><tr><td>Data A</td><td>Data B</td></tr></tbody></table><p></p>';
-    if (richRef.current) {
-      richRef.current.innerHTML += tableHtml;
-      setPertanyaanHtml(richRef.current.innerHTML);
-    }
-  };
-
-  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string' && richRef.current) {
-        richRef.current.innerHTML += `<p><img src="${reader.result}" alt="Gambar soal" /></p>`;
-        setPertanyaanHtml(richRef.current.innerHTML);
-      }
-    };
-    reader.readAsDataURL(file);
-  };
-
   const handleSaveQuestion = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingQuestion) return;
     setEditorError(null);
 
-    const htmlContent = (richRef.current?.innerHTML || pertanyaanHtml).trim();
-    const plainText = htmlContent
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/&nbsp;/gi, ' ')
-      .trim();
-    const hasVisualMedia = /<(img|table|svg)\b/i.test(htmlContent);
-    if (!plainText && !hasVisualMedia) {
+    const rawQuestionHtml = sanitizeRichHtmlForStorage(pertanyaanHtml);
+    if (!hasRichMediaOrText(rawQuestionHtml)) {
       setEditorError('Teks pertanyaan atau gambar/tabel wajib diisi.');
       return;
     }
 
     const cleanBobot = Number.isFinite(bobot) && bobot > 0 ? Math.min(100, Math.round(bobot)) : 10;
 
-    const cleanOpsi =
+    const preparedOpsiRaw =
       tipe === 'BENAR_SALAH'
         ? ['Benar', 'Salah']
         : tipe === 'ESAI'
           ? []
-          : opsi.map((o) => o.trim()).filter(Boolean);
+          : opsi
+              .map((o) => sanitizeRichHtmlForStorage(o))
+              .filter((o) => hasRichMediaOrText(o));
+
+    if ((tipe === 'PG' || tipe === 'PG_KOMPLEKS') && preparedOpsiRaw.length < 2) {
+      setEditorError('Minimal harus ada 2 pilihan jawaban yang berisi teks, tabel, atau gambar.');
+      return;
+    }
 
     let cleanKunci = kunciJawaban;
     if (tipe === 'PG' || tipe === 'PG_KOMPLEKS') {
-      if (cleanOpsi.length < 2) {
-        setEditorError('Minimal harus ada 2 pilihan jawaban yang terisi.');
-        return;
-      }
-      const validLetters = cleanOpsi.map((_, i) => getOptionLetter(i));
+      const validLetters = preparedOpsiRaw.map((_, i) => getOptionLetter(i));
       cleanKunci = kunciJawaban.filter((k) => validLetters.includes(k));
       if (cleanKunci.length === 0) {
         setEditorError('Pilih minimal 1 kunci jawaban pada opsi yang terisi.');
@@ -422,12 +393,34 @@ export const BankSoalPanel: React.FC<BankSoalPanelProps> = ({
     } else if (tipe === 'BENAR_SALAH') {
       cleanKunci = kunciJawaban[0] === 'Salah' ? ['Salah'] : ['Benar'];
     } else {
-      const rubric = (kunciJawaban[0] || '').trim();
-      cleanKunci = rubric ? [rubric] : [];
+      const rubric = sanitizeRichHtmlForStorage(kunciJawaban[0] || '');
+      cleanKunci = hasRichMediaOrText(rubric) ? [rubric] : [];
     }
 
     setSavingQuestion(true);
     try {
+      const compressedQuestionHtml = await compressHtmlEmbeddedImagesBrowser(rawQuestionHtml, {
+        maxDim: 1200,
+        maxDataUrlLength: 220_000,
+      });
+      const compressedOpsi: string[] = [];
+      for (const opt of preparedOpsiRaw) {
+        compressedOpsi.push(
+          await compressHtmlEmbeddedImagesBrowser(opt, {
+            maxDim: 760,
+            maxDataUrlLength: 120_000,
+          })
+        );
+      }
+      if (tipe === 'ESAI' && cleanKunci[0]) {
+        cleanKunci = [
+          await compressHtmlEmbeddedImagesBrowser(cleanKunci[0], {
+            maxDim: 900,
+            maxDataUrlLength: 160_000,
+          }),
+        ];
+      }
+
       if (editingId) {
         const existing = questions.find((q) => q.id === editingId);
         if (existing) {
@@ -435,8 +428,8 @@ export const BankSoalPanel: React.FC<BankSoalPanelProps> = ({
             ...existing,
             mataPelajaran: activeSubject,
             tipe,
-            pertanyaanHtml: htmlContent,
-            opsi: cleanOpsi,
+            pertanyaanHtml: compressedQuestionHtml,
+            opsi: compressedOpsi,
             kunciJawaban: cleanKunci,
             bobot: cleanBobot,
           });
@@ -445,8 +438,8 @@ export const BankSoalPanel: React.FC<BankSoalPanelProps> = ({
         await onAddQuestion({
           mataPelajaran: activeSubject,
           tipe,
-          pertanyaanHtml: htmlContent,
-          opsi: cleanOpsi,
+          pertanyaanHtml: compressedQuestionHtml,
+          opsi: compressedOpsi,
           kunciJawaban: cleanKunci,
           bobot: cleanBobot,
           createdBy: teacherName,
@@ -800,45 +793,36 @@ export const BankSoalPanel: React.FC<BankSoalPanelProps> = ({
               </div>
 
               <div>
-                <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                  <label className="text-xs font-semibold text-slate-700">
-                    Pertanyaan (Mendukung Paste Tabel &amp; Gambar dari Microsoft Word)
-                  </label>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={insertSampleTable}
-                      className="btn-press inline-flex items-center gap-1 rounded-xl border border-white/65 bg-white/60 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-white/85"
-                    >
-                      <TableIcon className="h-3.5 w-3.5" />
-                      <span>Sisipkan Tabel</span>
-                    </button>
-                    <label className="btn-press inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/65 bg-white/60 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-white/85">
-                      <ImageIcon className="h-3.5 w-3.5" />
-                      <span>Sisipkan Gambar</span>
-                      <input type="file" accept="image/*" className="hidden" onChange={handleImageUpload} />
-                    </label>
-                  </div>
-                </div>
-                <div
-                  ref={richRef}
-                  contentEditable
-                  onInput={(e) => setPertanyaanHtml(e.currentTarget.innerHTML)}
-                  className="rich-question-content glass-input min-h-[130px] rounded-xl p-3 text-sm text-slate-900"
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Pertanyaan (Mendukung Tabel, Gambar, Paste Word &amp; Screenshot Ctrl+V)
+                </label>
+                <RichContentEditor
+                  key={`q-stem-${editingId || 'new'}`}
+                  value={pertanyaanHtml}
+                  onChange={setPertanyaanHtml}
+                  variant="question"
+                  testId="question-stem-editor"
+                  ariaLabel="Editor Pertanyaan Soal"
+                  placeholder="Ketik pertanyaan di sini, sisipkan tabel custom, atau tempel/unggah gambar..."
                 />
               </div>
 
               {(tipe === 'PG' || tipe === 'PG_KOMPLEKS') && (
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <label className="text-xs font-semibold text-slate-700">
-                      Pilihan Jawaban &amp; Kunci ({tipe === 'PG_KOMPLEKS' ? 'Centang semua yang benar' : 'Pilih satu kunci'})
-                    </label>
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Pilihan Jawaban &amp; Kunci ({tipe === 'PG_KOMPLEKS' ? 'Centang semua yang benar' : 'Pilih satu kunci'})
+                      </label>
+                      <p className="text-[11px] text-slate-500">
+                        Setiap opsi jawaban A–E mendukung teks, tabel, dan gambar.
+                      </p>
+                    </div>
                     {opsi.length < 5 && (
                       <button
                         type="button"
                         onClick={() => setOpsi([...opsi, ''])}
-                        className="text-xs font-semibold text-emerald-700 hover:underline"
+                        className="btn-press rounded-lg border border-emerald-300/70 bg-emerald-50/70 px-2.5 py-1 text-xs font-semibold text-emerald-700 hover:bg-emerald-100/80"
                       >
                         + Tambah Opsi E
                       </button>
@@ -848,58 +832,81 @@ export const BankSoalPanel: React.FC<BankSoalPanelProps> = ({
                     const letter = getOptionLetter(idx);
                     const checked = kunciJawaban.includes(letter);
                     return (
-                      <div key={idx} className="flex items-center gap-2">
-                        {tipe === 'PG' ? (
-                          <input
-                            type="radio"
-                            name="kunci-pg"
-                            checked={checked}
-                            onChange={() => setKunciJawaban([letter])}
-                            aria-label={`Kunci ${letter}`}
-                            className="h-4 w-4 accent-emerald-700"
-                          />
-                        ) : (
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleComplexKey(letter)}
-                            aria-label={`Kunci ${letter}`}
-                            className="h-4 w-4 accent-emerald-700"
-                          />
-                        )}
-                        <span className="w-6 font-mono-tabular text-xs font-bold text-slate-700">
-                          {letter}.
-                        </span>
-                        <input
-                          type="text"
-                          required={idx < 2}
+                      <div
+                        key={`${editingId || 'new'}-opt-${idx}`}
+                        className={`rounded-2xl border p-3 transition-colors ${
+                          checked
+                            ? 'border-emerald-400/70 bg-emerald-50/55'
+                            : 'border-white/70 bg-white/45'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-1.5">
+                          <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                            {tipe === 'PG' ? (
+                              <input
+                                type="radio"
+                                name="kunci-pg"
+                                checked={checked}
+                                onChange={() => setKunciJawaban([letter])}
+                                aria-label={`Kunci ${letter}`}
+                                className="h-4 w-4 accent-emerald-700"
+                              />
+                            ) : (
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleComplexKey(letter)}
+                                aria-label={`Kunci ${letter}`}
+                                className="h-4 w-4 accent-emerald-700"
+                              />
+                            )}
+                            <span className="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-slate-900 font-mono-tabular text-xs font-bold text-white">
+                              {letter}
+                            </span>
+                            <span className="text-xs font-semibold text-slate-700">
+                              Opsi {letter} {idx < 2 ? '(Wajib)' : '(Opsional)'}
+                            </span>
+                            {checked && (
+                              <span className="rounded-md bg-emerald-700 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                                Kunci Benar
+                              </span>
+                            )}
+                          </label>
+
+                          {idx >= 2 && opsi.length > 2 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextOpsi = opsi.filter((_, oIdx) => oIdx !== idx);
+                                setOpsi(nextOpsi);
+                                const validNext = nextOpsi.map((_, i) => getOptionLetter(i));
+                                setKunciJawaban((prev) => {
+                                  const kept = prev.filter((k) => validNext.includes(k));
+                                  return kept.length > 0 ? kept : [validNext[0]];
+                                });
+                              }}
+                              aria-label={`Hapus opsi ${letter}`}
+                              className="btn-press rounded-lg p-1 text-slate-400 hover:bg-red-500/10 hover:text-red-600"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+
+                        <RichContentEditor
                           value={val}
-                          onChange={(e) => {
-                            const next = [...opsi];
-                            next[idx] = e.target.value;
-                            setOpsi(next);
+                          onChange={(nextHtml) => {
+                            setOpsi((prev) => {
+                              const next = [...prev];
+                              next[idx] = nextHtml;
+                              return next;
+                            });
                           }}
-                          placeholder={`Teks pilihan ${letter}${idx >= 4 ? ' (opsional)' : ''}`}
-                          className="glass-input flex-1 rounded-xl px-3 py-1.5 text-sm text-slate-900"
+                          variant="compact"
+                          testId={`question-option-${letter}`}
+                          ariaLabel={`Teks atau media pilihan ${letter}`}
+                          placeholder={`Isi jawaban ${letter}, atau klik Tabel / Gambar di kanan atas...`}
                         />
-                        {idx >= 2 && opsi.length > 2 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const nextOpsi = opsi.filter((_, oIdx) => oIdx !== idx);
-                              setOpsi(nextOpsi);
-                              const validNext = nextOpsi.map((_, i) => getOptionLetter(i));
-                              setKunciJawaban((prev) => {
-                                const kept = prev.filter((k) => validNext.includes(k));
-                                return kept.length > 0 ? kept : [validNext[0]];
-                              });
-                            }}
-                            aria-label={`Hapus opsi ${letter}`}
-                            className="btn-press rounded-lg p-1.5 text-slate-400 hover:bg-red-500/10 hover:text-red-600"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        )}
                       </div>
                     );
                   })}
@@ -933,15 +940,18 @@ export const BankSoalPanel: React.FC<BankSoalPanelProps> = ({
 
               {tipe === 'ESAI' && (
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Pedoman Jawaban Esai (Opsional)
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Pedoman Jawaban Esai (Opsional — Mendukung Tabel &amp; Gambar)
                   </label>
-                  <textarea
-                    rows={3}
+                  <RichContentEditor
+                    key={`q-rubric-${editingId || 'new'}`}
                     value={kunciJawaban[0] || ''}
-                    onChange={(e) => setKunciJawaban([e.target.value])}
-                    placeholder="Tulis poin kunci jawaban sebagai panduan koreksi..."
-                    className="glass-input w-full rounded-xl px-3.5 py-2 text-sm text-slate-900"
+                    onChange={(nextHtml) => setKunciJawaban([nextHtml])}
+                    variant="compact"
+                    minHeightClass="min-h-[92px] max-h-[240px] overflow-y-auto"
+                    testId="question-essay-rubric-editor"
+                    ariaLabel="Pedoman Jawaban Esai"
+                    placeholder="Tulis poin kunci jawaban, tabel rubrik, atau gambar panduan koreksi..."
                   />
                 </div>
               )}

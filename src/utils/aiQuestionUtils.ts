@@ -477,10 +477,17 @@ function normalizeQuestionType(
 }
 
 function cleanOptionText(rawOpt: unknown): string {
-  const unwrapped = String(rawOpt || '')
-    .trim()
-    .replace(/^<(?:p|div|span)[^>]*>([\s\S]*?)<\/(?:p|div|span)>$/i, '$1')
-    .trim();
+  const trimmed = String(rawOpt || '').trim();
+  if (!trimmed) return '';
+  // If option contains tables, images, or multiple block elements, preserve the HTML structure cleanly
+  if (/<(?:table|img|svg|ul|ol|figure)\b/i.test(trimmed)) {
+    return stripMultilingualOptionPrefix(trimmed);
+  }
+  const singleBlockMatch = trimmed.match(/^<(p|div|span)[^>]*>([\s\S]*)<\/\1>$/i);
+  const unwrapped =
+    singleBlockMatch && !/<\/(?:p|div)>/i.test(singleBlockMatch[2])
+      ? singleBlockMatch[2].trim()
+      : trimmed;
   return stripMultilingualOptionPrefix(unwrapped);
 }
 

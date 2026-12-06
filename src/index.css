@@ -1520,12 +1520,19 @@ html[data-perf-tier='lite'] .glass-modal {
   display: none;
 }
 
-/* Rich HTML table preservation for Word/Docx imported questions */
+/* Rich HTML table preservation for Word/Docx imported and manually created questions & options */
 .rich-question-content {
   contain: layout style;
   overflow-wrap: anywhere;
   max-width: 100%;
   color: #090d16;
+}
+
+.rich-question-content[contenteditable='true']:empty::before {
+  content: attr(data-placeholder);
+  color: #94a3b8;
+  pointer-events: none;
+  display: block;
 }
 
 .rich-question-content table {
@@ -1559,6 +1566,37 @@ html[data-perf-tier='lite'] .glass-modal {
   border-radius: 0.75rem;
   margin: 0.5rem 0;
   border: 1px solid rgba(255, 255, 255, 0.85);
+}
+
+/* Compact media sizing inside answer options (PG / PG Kompleks) */
+.rich-option-content {
+  font-size: inherit;
+}
+
+.rich-option-content p {
+  margin: 0;
+}
+
+.rich-option-content p + p {
+  margin-top: 0.25rem;
+}
+
+.rich-option-content table {
+  margin: 0.35rem 0;
+  font-size: 0.8rem;
+}
+
+.rich-option-content th,
+.rich-option-content td {
+  padding: 0.32rem 0.55rem;
+}
+
+.rich-option-content img {
+  max-height: 220px;
+  width: auto;
+  max-width: 100%;
+  object-fit: contain;
+  margin: 0.3rem 0;
 }
 
 .rich-question-content blockquote,

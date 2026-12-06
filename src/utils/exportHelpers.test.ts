@@ -96,3 +96,36 @@ test('buildStudentBackupFilename generates sanitized HTML filename from student,
   });
   assert.equal(filename, 'Jawaban_Nilai_Fatimah_Az-Zahra_VII-A_Bahasa_Arab_Fiqih_2026-12-02.html');
 });
+
+test('buildStudentExamReceiptHtml preserves rich essay tables and images while stripping unsafe tags', () => {
+  const richResult: ExamResult = {
+    ...sampleResult,
+    jawabanDetail: [
+      {
+        questionId: 'q_rich',
+        tipe: 'ESAI',
+        jawaban: [
+          '<p>Hasil pengamatan:</p><table><tbody><tr><th>No</th><th>Nilai</th></tr><tr><td>1</td><td>100</td></tr></tbody></table><script>alert(1)</script><img src="data:image/png;base64,AAAA" alt="diagram">',
+        ],
+      },
+    ],
+  };
+  const richExam: ExamSchedule = {
+    ...sampleExam,
+    questionsSnapshot: [
+      {
+        ...sampleExam.questionsSnapshot[0],
+        id: 'q_rich',
+        tipe: 'ESAI',
+        pertanyaanHtml: '<p>Jelaskan grafik</p><img src="data:image/png;base64,BBBB" alt="soal">',
+        opsi: [],
+        kunciJawaban: ['Rubrik'],
+      },
+    ],
+  };
+  const html = buildStudentExamReceiptHtml(richResult, richExam);
+  assert.ok(html.includes('Jelaskan grafik [Gambar]'));
+  assert.ok(html.includes('<table><tbody><tr><th>No</th><th>Nilai</th></tr>'));
+  assert.ok(html.includes('<img src="data:image/png;base64,AAAA"'));
+  assert.ok(!html.includes('<script>alert(1)</script>'));
+});

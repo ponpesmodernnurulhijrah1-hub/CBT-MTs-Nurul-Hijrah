@@ -24,6 +24,11 @@ import {
 import { recalculateResultWithEssayScore } from '../utils/examLogic';
 import { getViolationHistoryForResult } from '../utils/violationTracker';
 import { suggestEssayScoreWithGemini } from '../utils/connectionUtils';
+import {
+  extractPlainTextFromHtml,
+  formatRichOptionOrAnswerHtml,
+  sanitizeRichHtmlForStorage,
+} from '../utils/richMediaHelpers';
 
 interface ResultsPanelProps {
   results: ExamResult[];
@@ -137,9 +142,9 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
       const items = essayDetails.map((ans) => {
         const snap = relatedExam?.questionsSnapshot.find((q) => q.id === ans.questionId);
         return {
-          questionHtml: snap?.pertanyaanHtml || `Soal Esai (${liveEditingResult.mataPelajaran})`,
-          rubric: snap?.kunciJawaban?.join('; ') || '',
-          studentAnswer: ans.jawaban.join(' ') || '',
+          questionHtml: extractPlainTextFromHtml(snap?.pertanyaanHtml || '') || `Soal Esai (${liveEditingResult.mataPelajaran})`,
+          rubric: extractPlainTextFromHtml(snap?.kunciJawaban?.join('; ') || ''),
+          studentAnswer: extractPlainTextFromHtml(ans.jawaban.join(' ')),
           bobot: snap?.bobot || 20,
         };
       });
@@ -626,12 +631,26 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
                     {q && (
                       <div
                         className="rich-question-content text-sm text-slate-800 mb-2"
-                        dangerouslySetInnerHTML={{ __html: q.pertanyaanHtml }}
+                        dangerouslySetInnerHTML={{
+                          __html: sanitizeRichHtmlForStorage(q.pertanyaanHtml) || q.pertanyaanHtml,
+                        }}
                       />
                     )}
                     <div className="rounded-xl border border-white/60 bg-white/55 px-3 py-2 text-xs text-slate-700">
                       <strong>Jawaban Siswa:</strong>{' '}
-                      {ans.jawaban.length > 0 ? ans.jawaban.join(', ') : '(Tidak dijawab)'}
+                      {ans.jawaban.length === 0 ? (
+                        '(Tidak dijawab)'
+                      ) : ans.tipe === 'ESAI' ? (
+                        <div
+                          dir="auto"
+                          className="rich-question-content rich-option-content mt-1 text-slate-900"
+                          dangerouslySetInnerHTML={{
+                            __html: formatRichOptionOrAnswerHtml(ans.jawaban.join('\n')),
+                          }}
+                        />
+                      ) : (
+                        ans.jawaban.join(', ')
+                      )}
                     </div>
                   </div>
                 );
