@@ -147,7 +147,14 @@ export function filterOutPendingDeletes<T>(
  * Determines whether the database should seed default demo questions/exams.
  * Once seeded, deleting all exams/questions intentionally must never resurrect seed data on reload.
  */
-import type { ExamResult, ExamSchedule, Question, SyncStatus, TeacherAccount } from '../types/cbt';
+import type {
+  ExamResult,
+  ExamSchedule,
+  Question,
+  StudentFeedback,
+  SyncStatus,
+  TeacherAccount,
+} from '../types/cbt';
 
 export function shouldSeedInitialDatabase(params: {
   hasLocalSnapshot: boolean;
@@ -349,11 +356,14 @@ export function reassembleExamScheduleFromChunks(
  * so critical pending submission queues (`SYNC_QUEUE_LS_KEY`) are never starved by image-heavy question banks.
  */
 export function compactStateForLocalStorage<
-  T extends { questions?: Question[]; liveStreams?: unknown[] }
+  T extends { questions?: Question[]; liveStreams?: unknown[]; feedbacks?: StudentFeedback[] }
 >(state: T, maxBytes: number = 2_800_000): T {
   const compactBase = {
     ...state,
     liveStreams: [],
+    ...(Array.isArray(state.feedbacks)
+      ? { feedbacks: state.feedbacks.slice(0, 200) }
+      : {}),
   } as T;
   if (estimateJsonByteSize(compactBase) <= maxBytes) {
     return compactBase;
@@ -379,6 +389,7 @@ export function cascadeSubjectRename(params: {
   questions: Question[];
   exams: ExamSchedule[];
   results: ExamResult[];
+  feedbacks?: StudentFeedback[];
 }) {
   const { oldName, newName } = params;
   if (!oldName || oldName === newName) {
@@ -387,10 +398,12 @@ export function cascadeSubjectRename(params: {
       questions: params.questions,
       exams: params.exams,
       results: params.results,
+      feedbacks: params.feedbacks ?? ([] as StudentFeedback[]),
       affectedTeachers: [] as TeacherAccount[],
       affectedQuestions: [] as Question[],
       affectedExams: [] as ExamSchedule[],
       affectedResults: [] as ExamResult[],
+      affectedFeedbacks: [] as StudentFeedback[],
     };
   }
 
@@ -432,15 +445,25 @@ export function cascadeSubjectRename(params: {
     return updated;
   });
 
+  const affectedFeedbacks: StudentFeedback[] = [];
+  const feedbacks = (params.feedbacks ?? []).map((f) => {
+    if (f.mataPelajaran !== oldName) return f;
+    const updated = { ...f, mataPelajaran: newName };
+    affectedFeedbacks.push(updated);
+    return updated;
+  });
+
   return {
     teachers,
     questions,
     exams,
     results,
+    feedbacks,
     affectedTeachers,
     affectedQuestions,
     affectedExams,
     affectedResults,
+    affectedFeedbacks,
   };
 }
 
@@ -505,7 +528,14 @@ export function inferSyncMetadataFromLabel(
   const lowerCol = (colName || '').toLowerCase();
 
   let entity: SyncLogEntity = 'Sistem';
-  if (lowerCol.includes('subject') || lowerLabel.includes('mapel')) entity = 'Mapel';
+  if (
+    lowerCol.includes('feedback') ||
+    lowerLabel.includes('umpan balik') ||
+    lowerLabel.includes('pendapat') ||
+    lowerLabel.includes('tanggapan')
+  )
+    entity = 'Umpan Balik';
+  else if (lowerCol.includes('subject') || lowerLabel.includes('mapel')) entity = 'Mapel';
   else if (lowerCol.includes('class') || lowerLabel.includes('kelas')) entity = 'Kelas';
   else if (lowerCol.includes('teacher') || lowerLabel.includes('guru')) entity = 'Guru';
   else if (lowerCol.includes('question') || lowerLabel.includes('soal')) entity = 'Soal';
@@ -519,7 +549,7 @@ export function inferSyncMetadataFromLabel(
   let action: SyncLogAction = 'Sinkron';
   if (lowerLabel.includes('manual') || lowerLabel.includes('paksa')) action = 'Paksa';
   else if (lowerLabel.includes('hapus') || lowerLabel.includes('kosong')) action = 'Hapus';
-  else if (lowerLabel.includes('tambah') || lowerLabel.includes('terbit') || lowerLabel.includes('simpan'))
+  else if (lowerLabel.includes('tambah') || lowerLabel.includes('terbit') || lowerLabel.includes('simpan') || lowerLabel.includes('kirim'))
     action = 'Tambah';
   else if (
     lowerLabel.includes('perbarui') ||
@@ -527,7 +557,9 @@ export function inferSyncMetadataFromLabel(
     lowerLabel.includes('edit') ||
     lowerLabel.includes('diaktifkan') ||
     lowerLabel.includes('dihentikan') ||
-    lowerLabel.includes('koreksi')
+    lowerLabel.includes('koreksi') ||
+    lowerLabel.includes('dibaca') ||
+    lowerLabel.includes('tanggapi')
   ) {
     action = 'Ubah';
   }

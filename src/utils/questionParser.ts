@@ -19,6 +19,16 @@ import {
   stripMultilingualOptionPrefix,
 } from './multilingualQuestionHelpers.ts';
 
+export interface VisionOptionImageBox {
+  optionIndex: number;
+  box: [number, number, number, number];
+}
+
+export interface VisionImageCrops {
+  stem?: Array<[number, number, number, number]>;
+  options?: VisionOptionImageBox[];
+}
+
 export interface ParsedQuestionDraft {
   tipe: QuestionType;
   pertanyaanHtml: string;
@@ -27,6 +37,7 @@ export interface ParsedQuestionDraft {
   bobot: number;
   pembahasan?: string;
   kesulitan?: 'Mudah' | 'Sedang' | 'Sulit';
+  visionImageCrops?: VisionImageCrops;
 }
 
 interface ConsolidatedAnswerInfo {
@@ -159,14 +170,52 @@ function normalizeTabularQuestionType(rawType: string): QuestionType | null {
   return normalizeMultilingualQuestionType(rawType);
 }
 
+interface ParseRowsOptions {
+  allowRichCellHtml?: boolean;
+}
+
+function hasRichOptionMedia(html: string): boolean {
+  return /<(?:img|table|svg|sub|sup)\b/i.test(html);
+}
+
+function cleanRichCellOrOptionFragment(rawHtml: string): string {
+  let cleaned = String(rawHtml || '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<\/?(?:o:p|w:[^>\s]*|m:[^>\s]*|v:[^>\s]*|st1:[^>\s]*|xml)[^>]*>/gi, '')
+    .replace(/\s+(?:style|class|lang|align|valign|bgcolor|border|cellpadding|cellspacing|width|height)=(["'])[\s\S]*?\1/gi, '')
+    .replace(/\s+dir=(["'])(?:ltr|auto)\1/gi, '')
+    .replace(/<\/?(?:span|font)\b[^>]*>/gi, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  // Unwrap single outer <p>...</p> or <div>...</div> when there are no nested block siblings
+  const singleWrap = cleaned.match(/^<(p|div)\b[^>]*>([\s\S]*)<\/\1>$/i);
+  if (singleWrap && !/<(?:p|div)\b/i.test(singleWrap[2])) {
+    cleaned = singleWrap[2].trim();
+  }
+  return cleaned;
+}
+
+function extractCellValuePreservingRichMedia(rawCellHtml: string): string {
+  if (hasRichOptionMedia(rawCellHtml)) {
+    return cleanRichCellOrOptionFragment(rawCellHtml);
+  }
+  return stripTagsToText(rawCellHtml);
+}
+
 /**
  * Converts structured CSV/Excel question-bank rows (in any language) directly into
  * validated `ParsedQuestionDraft[]`.
  */
-export function parseRowsToQuestionDrafts(rows: string[][]): ParsedQuestionDraft[] {
+export function parseRowsToQuestionDrafts(
+  rows: string[][],
+  options: ParseRowsOptions = {}
+): ParsedQuestionDraft[] {
   if (!Array.isArray(rows) || rows.length < 2) return [];
   const colMap = detectQuestionBankHeaderMap(rows);
   if (!colMap) return [];
+  const allowRichCellHtml = Boolean(options.allowRichCellHtml);
 
   const drafts: ParsedQuestionDraft[] = [];
 
@@ -187,7 +236,11 @@ export function parseRowsToQuestionDrafts(rows: string[][]): ParsedQuestionDraft
 
     const rawOpsi = colMap.opsiCols
       .map((colIdx) => (colIdx !== -1 ? String(row[colIdx] || '').trim() : ''))
-      .map((opt) => stripMultilingualOptionPrefix(opt))
+      .map((opt) =>
+        allowRichCellHtml && hasRichOptionMedia(opt)
+          ? stripOptionMarkerFromHtml(cleanRichCellOrOptionFragment(opt))
+          : stripMultilingualOptionPrefix(opt)
+      )
       .filter(Boolean);
 
     const parsedKeyLetters = extractOptionLettersFromKey(rawKey, rawOpsi.length || 5);
@@ -234,15 +287,23 @@ export function parseRowsToQuestionDrafts(rows: string[][]): ParsedQuestionDraft
       kunciJawaban = parsedKeyLetters.length > 0 ? [parsedKeyLetters[0]] : ['A'];
     }
 
-    const pertanyaanLines = rawPertanyaan
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((line) => `<p${isPredominantlyRtl(line) ? ' dir="rtl"' : ''}>${escapeHtml(line)}</p>`)
-      .join('\n');
-    const pertanyaanHtml =
-      pertanyaanLines ||
-      `<p${isPredominantlyRtl(rawPertanyaan) ? ' dir="rtl"' : ''}>${escapeHtml(rawPertanyaan)}</p>`;
+    let pertanyaanHtml: string;
+    if (allowRichCellHtml && hasRichOptionMedia(rawPertanyaan)) {
+      const cleanedStem = cleanRichCellOrOptionFragment(rawPertanyaan);
+      pertanyaanHtml = /^<(?:p|div|table)\b/i.test(cleanedStem)
+        ? cleanedStem
+        : `<p${isPredominantlyRtl(cleanedStem) ? ' dir="rtl"' : ''}>${cleanedStem}</p>`;
+    } else {
+      const pertanyaanLines = rawPertanyaan
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => `<p${isPredominantlyRtl(line) ? ' dir="rtl"' : ''}>${escapeHtml(line)}</p>`)
+        .join('\n');
+      pertanyaanHtml =
+        pertanyaanLines ||
+        `<p${isPredominantlyRtl(rawPertanyaan) ? ' dir="rtl"' : ''}>${escapeHtml(rawPertanyaan)}</p>`;
+    }
     const bobot =
       Number.isFinite(rawBobot) && rawBobot >= 1 && rawBobot <= 100
         ? Math.round(rawBobot)
@@ -280,10 +341,10 @@ function parseQuestionBankTablesFromHtml(html: string): ParsedQuestionDraft[] {
     if (trMatches.length < 2) continue;
     const rows = trMatches.map((tr) =>
       Array.from(tr[1].matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)).map((cell) =>
-        stripTagsToText(cell[1])
+        extractCellValuePreservingRichMedia(cell[1])
       )
     );
-    const parsedFromTable = parseRowsToQuestionDrafts(rows);
+    const parsedFromTable = parseRowsToQuestionDrafts(rows, { allowRichCellHtml: true });
     if (parsedFromTable.length > 0) {
       collected.push(...parsedFromTable);
     }
@@ -831,8 +892,48 @@ const LINE_OPTION_PREFIX_REGEX = new RegExp(
   'u'
 );
 
+const HTML_OPTION_MARKER_PREFIX_REGEX = new RegExp(
+  `^((?:\\s|<\\/?(?:p|div|strong|b|em|i|u|span)\\b[^>]*>)*)\\(?(${MULTILINGUAL_OPTION_LETTER_CLASS})(?:\\s*[.)\\]:-]|\\s*[\\u3001\\uFF0E\\uFF09])(?:\\s|&nbsp;)*([\\s\\S]*)$`,
+  'iu'
+);
+
+const STANDALONE_OPTION_LABEL_BLOCK_REGEX = new RegExp(
+  `<(p|div|li)\\b[^>]*>\\s*(?:<(?:strong|b|em|i|u|span)\\b[^>]*>\\s*)*\\(?(${MULTILINGUAL_OPTION_LETTER_CLASS})\\s*[.):\\u3001\\uFF0E-]?\\s*(?:<\\/(?:strong|b|em|i|u|span)>\\s*)*<\\/\\1>\\s*<(p|div)\\b[^>]*>([\\s\\S]*?)<\\/\\3>`,
+  'giu'
+);
+
+function stripOptionMarkerFromHtml(rawHtml: string): string {
+  const m = String(rawHtml || '').match(HTML_OPTION_MARKER_PREFIX_REGEX);
+  if (!m) {
+    return stripMultilingualOptionPrefix(rawHtml);
+  }
+  let rest = (m[3] || '').trim();
+  // Drop orphaned closing inline emphasis tag at the start (e.g., from "<strong>A.</strong> <img ...>")
+  rest = rest.replace(/^(?:\s*<\/(?:strong|b|em|i|u|span)>\s*)+/i, '').trim();
+  rest = cleanRichCellOrOptionFragment(rest);
+  return rest;
+}
+
+function mergeSeparatedOptionLabelAndMediaBlocks(html: string): string {
+  if (!/<img\b|<table\b|<svg\b/i.test(html)) return html;
+  return html.replace(
+    STANDALONE_OPTION_LABEL_BLOCK_REGEX,
+    (_full, openTag: string, letter: string, _nextTag: string, nextInner: string) => {
+      if (/<(?:img|table|svg)\b/i.test(nextInner)) {
+        return `<${openTag}>${letter}. ${nextInner}</${openTag}>`;
+      }
+      return _full;
+    }
+  );
+}
+
 const LINE_OPTION_STRIP_BLOCK_REGEX = new RegExp(
-  `<(p|div|li)[^>]*>\\s*\\(?${MULTILINGUAL_OPTION_LETTER_CLASS}${OPTION_MARKER_SEPARATOR}(?:(?!<\\/?\\1\\b)[\\s\\S])*?<\\/\\1>`,
+  `<(p|div|li)[^>]*>\\s*(?:<(?:strong|b|em|i|u|span)\\b[^>]*>\\s*)*\\(?${MULTILINGUAL_OPTION_LETTER_CLASS}${OPTION_MARKER_SEPARATOR}(?:(?!<\\/?\\1\\b)[\\s\\S])*?<\\/\\1>`,
+  'giu'
+);
+
+const LINE_OPTION_STRIP_IMAGE_BLOCK_REGEX = new RegExp(
+  `<(p|div|li)[^>]*>\\s*(?:<(?:strong|b|em|i|u|span)\\b[^>]*>\\s*)*\\(?${MULTILINGUAL_OPTION_LETTER_CLASS}[.):\\u3001\\uFF0E-]?\\s*(?:<\\/(?:strong|b|em|i|u|span)>\\s*)*(?:(?!<\\/?\\1\\b)[\\s\\S])*?<(?:img|table|svg)\\b(?:(?!<\\/?\\1\\b)[\\s\\S])*?<\\/\\1>`,
   'giu'
 );
 
@@ -848,9 +949,18 @@ function segmentContainsOptions(segmentHtml: string, plain: string): boolean {
   );
   if (multilineOptRegex.test(plain)) return true;
   if (
-    new RegExp(`<td[^>]*>\\s*\\(?${MULTILINGUAL_OPTION_LETTER_CLASS}[.):\\u3001\\uFF0E\\s-]`, 'iu').test(
+    new RegExp(`<td[^>]*>\\s*(?:<(?:strong|b|span)[^>]*>\\s*)*\\(?${MULTILINGUAL_OPTION_LETTER_CLASS}[.):\\u3001\\uFF0E\\s-]`, 'iu').test(
       segmentHtml
     )
+  ) {
+    return true;
+  }
+  if (
+    /<(?:img|table|svg)\b/i.test(segmentHtml) &&
+    new RegExp(
+      `(?:^|\\n|<br\\s*\\/?>|<(?:p|div|li|td)[^>]*>)\\s*(?:<(?:strong|b|span)[^>]*>\\s*)*\\(?${MULTILINGUAL_OPTION_LETTER_CLASS}[.):\\u3001\\uFF0E-]`,
+      'imu'
+    ).test(segmentHtml)
   ) {
     return true;
   }
@@ -860,7 +970,7 @@ function segmentContainsOptions(segmentHtml: string, plain: string): boolean {
 
 /**
  * Extracts options placed inside 2-column or grid layout `<table>`s (without harming real data tables)
- * across Latin, Arabic (`أ/ب/ج/د/هـ`), Fullwidth, CJK, etc.
+ * across Latin, Arabic (`أ/ب/ج/د/هـ`), Fullwidth, CJK, etc., preserving any embedded <img> or rich formatting.
  */
 function extractOptionsFromLayoutTables(segmentHtml: string): {
   htmlWithoutOptionTables: string;
@@ -872,21 +982,38 @@ function extractOptionsFromLayoutTables(segmentHtml: string): {
     `^\\(?(${MULTILINGUAL_OPTION_LETTER_CLASS})${OPTION_MARKER_SEPARATOR}(.+)$`,
     'iu'
   );
+  const cellMarkerWithRichRegex = new RegExp(
+    `^\\(?(${MULTILINGUAL_OPTION_LETTER_CLASS})[.)\\]:\\u3001\\uFF0E-]?(?:\\s+([\\s\\S]*))?$`,
+    'iu'
+  );
   const pairCellLetterRegex = new RegExp(
     `^\\(?(${MULTILINGUAL_OPTION_LETTER_CLASS})[.)\\]:\\u3001\\uFF0E-]?$`,
     'iu'
   );
 
   const htmlWithoutOptionTables = segmentHtml.replace(tableRegex, (tableHtml) => {
-    const cells = Array.from(tableHtml.matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)).map((m) =>
-      stripTagsToText(m[1]).replace(/\s+/g, ' ').trim()
-    );
-    if (cells.length < 2) return tableHtml;
+    const rawCells = Array.from(tableHtml.matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)).map((m) => ({
+      raw: m[1],
+      plain: stripTagsToText(m[1]).replace(/\s+/g, ' ').trim(),
+      hasRich: hasRichOptionMedia(m[1]),
+    }));
+    if (rawCells.length < 2) return tableHtml;
 
-    // Pattern 1: cells start with "A. ...", "أ. ...", etc.
+    // Pattern 1: cells start with "A. ...", "أ. ...", or "A. <img ...>"
     const labeledCells: Array<{ letter: string; text: string }> = [];
-    for (const cell of cells) {
-      const m = cell.match(cellOptRegex);
+    for (const cell of rawCells) {
+      if (cell.hasRich) {
+        const plainMarker = cell.plain.match(cellMarkerWithRichRegex);
+        const latin = plainMarker ? normalizeOptionMarkerToLatin(plainMarker[1], false) : null;
+        if (latin) {
+          const strippedHtml = stripOptionMarkerFromHtml(cell.raw);
+          if (strippedHtml && (hasRichOptionMedia(strippedHtml) || stripTagsToText(strippedHtml).length > 0)) {
+            labeledCells.push({ letter: latin, text: strippedHtml });
+          }
+        }
+        continue;
+      }
+      const m = cell.plain.match(cellOptRegex);
       if (m) {
         const latin = normalizeOptionMarkerToLatin(m[1], false);
         if (latin) labeledCells.push({ letter: latin, text: m[2].trim() });
@@ -898,25 +1025,30 @@ function extractOptionsFromLayoutTables(segmentHtml: string): {
       return '';
     }
 
-    // Pattern 2: row-based key/value option table `<tr><td>A</td><td>Text</td></tr>`
+    // Pattern 2: row-based key/value option table `<tr><td>A</td><td>Text or <img ...></td></tr>`
     const rows = Array.from(tableHtml.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi));
     const rowPairs: Array<{ letter: string; text: string }> = [];
     let isAllOptionRows = rows.length >= 2 && rows.length <= 5;
     for (const row of rows) {
-      const rowCells = Array.from(row[1].matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)).map((m) =>
-        stripTagsToText(m[1]).replace(/\s+/g, ' ').trim()
-      );
-      if (rowCells.length !== 2) {
+      const rowRawCells = Array.from(row[1].matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)).map((m) => ({
+        raw: m[1],
+        plain: stripTagsToText(m[1]).replace(/\s+/g, ' ').trim(),
+        hasRich: hasRichOptionMedia(m[1]),
+      }));
+      if (rowRawCells.length !== 2) {
         isAllOptionRows = false;
         break;
       }
-      const letterMatch = rowCells[0].match(pairCellLetterRegex);
+      const letterMatch = rowRawCells[0].plain.match(pairCellLetterRegex);
       const latin = letterMatch ? normalizeOptionMarkerToLatin(letterMatch[1], false) : null;
-      if (!latin || !rowCells[1]) {
+      const optionValue = rowRawCells[1].hasRich
+        ? cleanRichCellOrOptionFragment(rowRawCells[1].raw)
+        : rowRawCells[1].plain;
+      if (!latin || !optionValue) {
         isAllOptionRows = false;
         break;
       }
-      rowPairs.push({ letter: latin, text: rowCells[1] });
+      rowPairs.push({ letter: latin, text: optionValue });
     }
     if (isAllOptionRows && rowPairs.length >= 2) {
       rowPairs.sort((a, b) => a.letter.charCodeAt(0) - b.letter.charCodeAt(0));
@@ -955,13 +1087,137 @@ function extractInlineOptionsFromLine(line: string): string[] {
   return extracted.length >= 2 ? extracted : [];
 }
 
+function extractInlineOptionsFromHtmlFragment(fragmentHtml: string): string[] {
+  const inlineRegex = new RegExp(
+    `(?:^|\\s|>)(?:\\(?(${MULTILINGUAL_OPTION_LETTER_CLASS})[.)\\]:\\u3001\\uFF0E-]|([Ⓐ-Ⓔⓐ-ⓔ]))(?:\\s|&nbsp;)+`,
+    'gu'
+  );
+  const matches = Array.from(fragmentHtml.matchAll(inlineRegex));
+  if (matches.length < 2) return [];
+
+  const mappedLetters = matches.map((m) => normalizeOptionMarkerToLatin(m[1] || m[2] || '', false));
+  if (mappedLetters[0] !== 'A' || mappedLetters[1] !== 'B') return [];
+
+  const extracted: string[] = [];
+  for (let i = 0; i < matches.length; i++) {
+    const startIdx = (matches[i].index ?? 0) + matches[i][0].length;
+    const endIdx = i + 1 < matches.length ? (matches[i + 1].index ?? fragmentHtml.length) : fragmentHtml.length;
+    const rawSlice = fragmentHtml.slice(startIdx, endIdx).trim();
+    const cleaned = hasRichOptionMedia(rawSlice)
+      ? cleanRichCellOrOptionFragment(rawSlice)
+      : stripTagsToText(rawSlice);
+    if (cleaned) extracted.push(cleaned);
+  }
+  return extracted.length >= 2 ? extracted : [];
+}
+
+function extractBlockOrLineOptions(bodyHtml: string): {
+  options: string[];
+  bodyWithoutOptions: string;
+} {
+  // Guard real data tables in the stem so we never misread tabular stem cells as line options
+  const stemTables: string[] = [];
+  const guardedHtml = bodyHtml.replace(/<table[\s\S]*?<\/table>/gi, (tbl) => {
+    const idx = stemTables.length;
+    stemTables.push(tbl);
+    return `\n__OPT_TBL_${idx}__\n`;
+  });
+
+  // Extract top-level blocks (<p>, <div>, <li>) OR fallback plain segments separated by newlines / <br>
+  const blockRegex = /<(p|div|li)\b[^>]*>((?:(?!<\/?\1\b)[\s\S])*)<\/\1>/gi;
+  const blocks = Array.from(guardedHtml.matchAll(blockRegex));
+  const richBlockOptions: string[] = [];
+  const consumedBlocks: string[] = [];
+
+  if (blocks.length > 0 && /<(?:img|table|svg|sub|sup)\b/i.test(guardedHtml)) {
+    for (const blk of blocks) {
+      const fullBlock = blk[0];
+      const innerHtml = blk[2];
+      const plain = stripTagsToText(innerHtml);
+      const blockHasRich = hasRichOptionMedia(innerHtml);
+
+      if (blockHasRich) {
+        const inlineRich = extractInlineOptionsFromHtmlFragment(innerHtml);
+        if (inlineRich.length >= 2) {
+          richBlockOptions.push(...inlineRich);
+          consumedBlocks.push(fullBlock);
+          continue;
+        }
+        const m = innerHtml.match(HTML_OPTION_MARKER_PREFIX_REGEX);
+        if (m && normalizeOptionMarkerToLatin(m[2], false)) {
+          const val = stripOptionMarkerFromHtml(innerHtml);
+          if (val && (hasRichOptionMedia(val) || stripTagsToText(val).length > 0)) {
+            richBlockOptions.push(val);
+            consumedBlocks.push(fullBlock);
+          }
+        }
+        continue;
+      }
+
+      const inlinePlain = extractInlineOptionsFromLine(plain);
+      if (inlinePlain.length >= 2) {
+        richBlockOptions.push(...inlinePlain);
+        consumedBlocks.push(fullBlock);
+        continue;
+      }
+      const mPlain = plain.match(LINE_OPTION_PREFIX_REGEX);
+      if (mPlain && normalizeOptionMarkerToLatin(mPlain[1], false)) {
+        richBlockOptions.push(mPlain[2].trim());
+        consumedBlocks.push(fullBlock);
+      }
+    }
+  }
+
+  if (richBlockOptions.length >= 2) {
+    let remaining = guardedHtml;
+    for (const blockStr of consumedBlocks) {
+      remaining = remaining.replace(blockStr, '');
+    }
+    remaining = remaining.replace(/__OPT_TBL_(\d+)__/g, (_m, idx) => stemTables[Number(idx)] || '');
+    return { options: richBlockOptions, bodyWithoutOptions: remaining };
+  }
+
+  // Fallback to plain line-by-line extraction (handles plain text, <br>-separated options, and inline options)
+  const plainForLines = stripTagsToText(guardedHtml);
+  const lines = plainForLines
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const lineOptions: string[] = [];
+
+  for (const line of lines) {
+    const inlineOpts = extractInlineOptionsFromLine(line);
+    if (inlineOpts.length >= 2) {
+      lineOptions.push(...inlineOpts);
+      continue;
+    }
+    const m = line.match(LINE_OPTION_PREFIX_REGEX);
+    if (m && normalizeOptionMarkerToLatin(m[1], false)) {
+      lineOptions.push(m[2].trim());
+    }
+  }
+
+  let nextHtml = bodyHtml;
+  if (lineOptions.length >= 2) {
+    nextHtml = bodyHtml
+      .replace(LINE_OPTION_STRIP_BLOCK_REGEX, '')
+      .replace(LINE_OPTION_STRIP_IMAGE_BLOCK_REGEX, '')
+      .replace(LINE_OPTION_STRIP_TEXT_REGEX, '');
+  }
+
+  return { options: lineOptions, bodyWithoutOptions: nextHtml };
+}
+
 function parseSingleQuestionSegment(
   segmentHtml: string,
   consolidated?: ConsolidatedAnswerInfo,
   sharedStimulusHtml?: string
 ): ParsedQuestionDraft | null {
-  const plain = stripTagsToText(segmentHtml);
-  if (!plain || plain.length < 2) return null;
+  const normalizedSegmentHtml = mergeSeparatedOptionLabelAndMediaBlocks(segmentHtml);
+  const plain = stripTagsToText(normalizedSegmentHtml);
+  if ((!plain || plain.length < 2) && !/<(?:img|table|svg)\b/i.test(normalizedSegmentHtml)) {
+    return null;
+  }
 
   // Skip stray heading-only blocks in any language (e.g. "PILIHAN GANDA", "SECTION A", "القسم الأول")
   if (
@@ -969,7 +1225,7 @@ function parseSingleQuestionSegment(
       plain
     ) &&
     plain.length < 80 &&
-    !segmentContainsOptions(segmentHtml, plain)
+    !segmentContainsOptions(normalizedSegmentHtml, plain)
   ) {
     return null;
   }
@@ -1019,7 +1275,7 @@ function parseSingleQuestionSegment(
     `^(\\s*(?:<(?:p|div|strong|b|h[1-6])[^>]*>\\s*)*)(?:(?:${MULTILINGUAL_QUESTION_PREFIX_WORDS})\\s*[0-9٠-٩۰-۹０-９]{1,3}[\\.\\):：]?|\\(?[0-9٠-٩۰-۹０-９]{1,3}[\\.\\)\\u3001\\uFF0E]|第[0-9٠-٩۰-۹０-９]{1,3}题|問[0-9٠-٩۰-۹０-９]{1,3})\\s*`,
     'iu'
   );
-  let bodyHtml = segmentHtml.replace(leadQStripRegex, '$1');
+  let bodyHtml = normalizedSegmentHtml.replace(leadQStripRegex, '$1');
 
   // Strip Key / Explanation / Type / Weight metadata lines from body HTML
   const metaLabelsPattern = `(?:${MULTILINGUAL_KEY_LABEL_PATTERN}|${MULTILINGUAL_TYPE_LABEL_PATTERN}|${MULTILINGUAL_WEIGHT_LABEL_PATTERN}|${MULTILINGUAL_EXPLANATION_LABEL_PATTERN})`;
@@ -1037,33 +1293,12 @@ function parseSingleQuestionSegment(
   const { htmlWithoutOptionTables, tableOptions } = extractOptionsFromLayoutTables(bodyHtml);
   bodyHtml = htmlWithoutOptionTables;
 
-  // Extract line-by-line options in any script (supporting inline multi-options too)
-  const plainForLines = stripTagsToText(bodyHtml);
-  const lines = plainForLines
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const lineOptions: string[] = [];
+  // Extract block/line options in any script while preserving any embedded <img> or formatting
+  const { options: lineOrBlockOptions, bodyWithoutOptions } = extractBlockOrLineOptions(bodyHtml);
 
-  for (const line of lines) {
-    const inlineOpts = extractInlineOptionsFromLine(line);
-    if (inlineOpts.length >= 2) {
-      lineOptions.push(...inlineOpts);
-      continue;
-    }
-    const m = line.match(LINE_OPTION_PREFIX_REGEX);
-    if (m && normalizeOptionMarkerToLatin(m[1], false)) {
-      lineOptions.push(m[2].trim());
-    }
-  }
-
-  const opsi = tableOptions.length >= 2 ? tableOptions : lineOptions;
-
-  // Strip extracted line options cleanly from bodyHtml so options never duplicate in stem
-  if (lineOptions.length >= 2 && tableOptions.length < 2) {
-    bodyHtml = bodyHtml
-      .replace(LINE_OPTION_STRIP_BLOCK_REGEX, '')
-      .replace(LINE_OPTION_STRIP_TEXT_REGEX, '');
+  const opsi = tableOptions.length >= 2 ? tableOptions : lineOrBlockOptions;
+  if (lineOrBlockOptions.length >= 2 && tableOptions.length < 2) {
+    bodyHtml = bodyWithoutOptions;
   }
 
   // Classify QuestionType & keys

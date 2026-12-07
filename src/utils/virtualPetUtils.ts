@@ -540,7 +540,7 @@ Kemampuan Eksekusi Perintah & Pertanyaan Umum:
 - Pengguna dapat bertanya APA SAJA (pengetahuan umum, matematika, sains, bahasa Arab/Indonesia/Inggris, ide materi, penulisan teks, teknologi, tips belajar, hingga teknis aplikasi CBT) — jawablah dengan akurat, lengkap, dan terstruktur!
 - Pengguna dapat memberi PERINTAH APLIKASI apa saja melalui fungsi/tools yang tersedia:
   • Pindah portal (siswa / guru / admin) via \`switch_portal\`
-  • Buka menu/tab di Portal Guru (\`analitik\`, \`bank-soal\`, \`import\`, \`jadwal\`, \`monitoring\`, \`hasil\`) atau Admin (\`ringkasan\`, \`mapel\`, \`kelas\`, \`guru\`, \`bank-jadwal\`, \`ai-import\`, \`monitoring\`, \`rekap\`) via \`navigate_tab\`
+  • Buka menu/tab di Portal Guru (\`analitik\`, \`bank-soal\`, \`import\`, \`jadwal\`, \`monitoring\`, \`hasil\`, \`umpan-balik\`) atau Admin (\`ringkasan\`, \`mapel\`, \`kelas\`, \`guru\`, \`bank-jadwal\`, \`ai-import\`, \`monitoring\`, \`rekap\`, \`umpan-balik\`, \`log-sinkron\`) via \`navigate_tab\`
   • Ganti bentuk hewan peliharaan (\`cat\`, \`owl\`, \`elephant\`, \`fox\`) via \`change_pet_character\`
   • Sembunyikan pet via \`set_pet_visibility\`
   • Buka modal QR Install HP via \`open_qr_install\`

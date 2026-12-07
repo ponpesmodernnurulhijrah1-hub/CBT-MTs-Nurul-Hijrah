@@ -38,6 +38,7 @@ export type SyncLogEntity =
   | 'Jadwal'
   | 'Hasil Ujian'
   | 'Pengawasan'
+  | 'Umpan Balik'
   | 'Sistem';
 
 export type SyncLogAction = 'Tambah' | 'Ubah' | 'Hapus' | 'Sinkron' | 'Paksa';
@@ -175,3 +176,29 @@ export interface LiveStreamSession {
   proctorAlarmTriggerAt?: number;
   updatedAt: number;
 }
+
+export type StudentFeedbackRecipient = 'Guru & Admin' | 'Guru Mapel' | 'Admin';
+
+export interface StudentFeedback {
+  id: string;
+  examId: string;
+  resultId?: string;
+  namaSiswa: string;
+  noPeserta?: string;
+  kelas: string;
+  mataPelajaran: string;
+  judulUjian: string;
+  rating: number;
+  kategori: string;
+  pesan: string;
+  tujuan: StudentFeedbackRecipient;
+  dibacaOlehGuru?: boolean;
+  dibacaOlehAdmin?: boolean;
+  tanggapan?: string;
+  ditanggapiOleh?: string;
+  ditanggapiPada?: string;
+  createdAt: string;
+  createdAtMs: number;
+  updatedAtMs?: number;
+}
+

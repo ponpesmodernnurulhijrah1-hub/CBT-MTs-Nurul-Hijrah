@@ -23,6 +23,9 @@ import {
   X,
   Printer,
   Download,
+  MessageSquare,
+  Star,
+  Edit3,
 } from 'lucide-react';
 import {
   downloadStudentAnswerAndScoreBackup,
@@ -35,9 +38,18 @@ import type {
   ExamSubmissionStatus,
   LiveStreamSession,
   Question,
+  StudentFeedback,
+  StudentFeedbackRecipient,
   SyncMutationOutcome,
   ViolationLogEntry,
 } from '../types/cbt';
+import {
+  FEEDBACK_CATEGORIES,
+  FEEDBACK_RECIPIENTS,
+  MAX_FEEDBACK_MESSAGE_LENGTH,
+  RATING_LABELS,
+  type CreateFeedbackInput,
+} from '../utils/feedbackUtils';
 import {
   APP_EXIT_GRACE_SECONDS,
   MAX_APP_EXIT_CHANCES,
@@ -84,6 +96,9 @@ interface StudentPortalProps {
   queuedMutationsCount?: number;
   onExamActiveChange: (active: boolean) => void;
   onSubmitExamResult: (result: ExamResult) => Promise<SyncMutationOutcome | void>;
+  onSubmitFeedback?: (
+    input: CreateFeedbackInput
+  ) => Promise<{ feedback: StudentFeedback; outcome: SyncMutationOutcome }>;
   onUpsertLiveStream: (session: LiveStreamSession) => Promise<void>;
   onDeleteLiveStream: (sessionId: string) => Promise<void>;
   onEnsureExamQuestions?: (examId: string) => Promise<Question[]>;
@@ -107,6 +122,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   queuedMutationsCount = 0,
   onExamActiveChange,
   onSubmitExamResult,
+  onSubmitFeedback,
   onUpsertLiveStream,
   onDeleteLiveStream,
   onEnsureExamQuestions,
@@ -160,6 +176,18 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   const [timerToast, setTimerToast] = useState<string | null>(null);
   const [backupSavedFile, setBackupSavedFile] = useState<string | null>(null);
   const [persistentAlarmOnSummary, setPersistentAlarmOnSummary] = useState(false);
+
+  // Post-exam student feedback state
+  const [feedbackRating, setFeedbackRating] = useState<number>(5);
+  const [feedbackCategory, setFeedbackCategory] = useState<string>(FEEDBACK_CATEGORIES[0]);
+  const [feedbackRecipient, setFeedbackRecipient] =
+    useState<StudentFeedbackRecipient>('Guru & Admin');
+  const [feedbackMessage, setFeedbackMessage] = useState('');
+  const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [submittedFeedback, setSubmittedFeedback] = useState<StudentFeedback | null>(null);
+  const [feedbackSyncState, setFeedbackSyncState] = useState<'synced' | 'queued'>('synced');
+  const [isEditingFeedback, setIsEditingFeedback] = useState(false);
 
   const alarmAudioSrc = useMemo(() => getLoudAlarmAudioSrc(), []);
   const alarmAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -227,10 +255,15 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
 
   // Automatically reflect background queue flush completion on receipt screen
   useEffect(() => {
-    if (stage === 'submitted' && submittedSyncState === 'queued' && cloudConnected && queuedMutationsCount === 0) {
-      setSubmittedSyncState('synced');
+    if (stage === 'submitted' && cloudConnected && queuedMutationsCount === 0) {
+      if (submittedSyncState === 'queued') {
+        setSubmittedSyncState('synced');
+      }
+      if (feedbackSyncState === 'queued') {
+        setFeedbackSyncState('synced');
+      }
     }
-  }, [stage, submittedSyncState, cloudConnected, queuedMutationsCount]);
+  }, [stage, submittedSyncState, feedbackSyncState, cloudConnected, queuedMutationsCount]);
 
   // Sync default class & exam options dynamically when Admin/Teacher updates
   useEffect(() => {
@@ -460,6 +493,13 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
 
         setSubmittedSummary(payload);
         setBackupSavedFile(null);
+        setFeedbackRating(5);
+        setFeedbackCategory(FEEDBACK_CATEGORIES[0]);
+        setFeedbackRecipient('Guru & Admin');
+        setFeedbackMessage('');
+        setFeedbackError(null);
+        setSubmittedFeedback(null);
+        setIsEditingFeedback(false);
         setStage('submitted');
         onExamActiveChange(false);
       } catch (err) {
@@ -1831,7 +1871,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
               </div>
             </div>
 
-            <div className="mt-6 flex flex-col sm:flex-row flex-wrap gap-2.5">
+            <div className="mt-6 flex flex-wrap gap-2.5">
               <button
                 type="button"
                 data-testid="student-download-backup-btn"
@@ -1842,7 +1882,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                   );
                   setBackupSavedFile(saved);
                 }}
-                className="btn-press inline-flex flex-1 min-w-[200px] items-center justify-center gap-2 rounded-xl border border-emerald-500/50 bg-emerald-500/15 px-4 py-3 text-xs font-bold text-emerald-950 hover:bg-emerald-500/25"
+                className="btn-press inline-flex flex-1 min-w-fit items-center justify-center gap-2 rounded-xl border border-emerald-500/50 bg-emerald-500/15 px-4 py-2.5 text-xs font-bold text-emerald-950 hover:bg-emerald-500/25 whitespace-nowrap"
               >
                 <Download className="h-4 w-4 text-emerald-700 shrink-0" />
                 <span>Simpan Hasil Jawaban &amp; Nilai</span>
@@ -1850,7 +1890,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
               <button
                 type="button"
                 onClick={() => printStudentExamReceipt(submittedSummary, activeExam || undefined)}
-                className="btn-press inline-flex flex-1 items-center justify-center gap-2 rounded-xl border border-white/75 bg-white/75 px-4 py-3 text-xs font-bold text-slate-800 hover:bg-white"
+                className="btn-press inline-flex flex-1 min-w-fit items-center justify-center gap-2 rounded-xl border border-white/75 bg-white/75 px-4 py-2.5 text-xs font-bold text-slate-800 hover:bg-white whitespace-nowrap"
               >
                 <Printer className="h-4 w-4 text-emerald-700 shrink-0" />
                 <span>Cetak Bukti</span>
@@ -1865,7 +1905,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                   setSubmittedSummary(null);
                   setTokenInput('');
                 }}
-                className="btn-press flex-1 rounded-xl bg-emerald-700 px-5 py-3 text-sm font-semibold text-white hover:bg-emerald-800"
+                className="btn-press flex-1 min-w-fit rounded-xl bg-emerald-700 px-5 py-2.5 text-xs sm:text-sm font-semibold text-white hover:bg-emerald-800 whitespace-nowrap"
               >
                 Kembali ke Beranda Ujian
               </button>
@@ -1876,6 +1916,271 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
               </p>
             )}
           </div>
+
+          {/* Post-Exam Student Feedback Card */}
+          {onSubmitFeedback && (
+            <section
+              aria-labelledby="student-feedback-heading"
+              data-testid="student-feedback-section"
+              className="surface-card mt-5 rounded-3xl p-6 sm:p-7 text-left"
+            >
+              <div className="flex items-start gap-3">
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-400/45 bg-emerald-500/15 text-emerald-800">
+                  <MessageSquare className="h-5 w-5" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <h2
+                    id="student-feedback-heading"
+                    className="font-display text-base font-bold text-slate-900"
+                  >
+                    Penyampaian &amp; Pendapat untuk Guru dan Admin
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-600">
+                    Sampaikan kesan, kendala soal, atau saran Anda setelah ujian. Masukan langsung tersinkron otomatis ke dashboard Guru dan Admin.
+                  </p>
+                </div>
+              </div>
+
+              {submittedFeedback && !isEditingFeedback ? (
+                <div
+                  data-testid="student-feedback-confirmation"
+                  className="glass-subtle mt-4 rounded-2xl p-4 space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-emerald-800">
+                      <CheckCircle2 className="h-4 w-4 text-emerald-700 shrink-0" />
+                      <span>
+                        {feedbackSyncState === 'synced'
+                          ? `Terkirim & tersinkron otomatis ke ${submittedFeedback.tujuan}`
+                          : 'Tersimpan lokal · Menyinkronkan otomatis ke Guru & Admin...'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFeedbackRating(submittedFeedback.rating);
+                        setFeedbackCategory(submittedFeedback.kategori);
+                        setFeedbackRecipient(submittedFeedback.tujuan);
+                        setFeedbackMessage(submittedFeedback.pesan);
+                        setIsEditingFeedback(true);
+                      }}
+                      className="btn-press inline-flex items-center gap-1 rounded-xl border border-white/75 bg-white/75 px-3 py-1 text-[11px] font-semibold text-slate-800 hover:bg-white whitespace-nowrap"
+                    >
+                      <Edit3 className="h-3 w-3 text-emerald-700" />
+                      <span>Ubah Pendapat</span>
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-600">
+                    <span className="inline-flex items-center gap-1 font-semibold text-slate-800">
+                      <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-400" />
+                      <span className="font-mono-tabular">{submittedFeedback.rating}/5</span>
+                    </span>
+                    <span aria-hidden="true">&middot;</span>
+                    <span>{submittedFeedback.kategori}</span>
+                    <span aria-hidden="true">&middot;</span>
+                    <span>Tujuan: {submittedFeedback.tujuan}</span>
+                  </div>
+
+                  <p className="text-xs leading-relaxed text-slate-800 whitespace-pre-wrap break-words">
+                    {submittedFeedback.pesan}
+                  </p>
+                </div>
+              ) : (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (feedbackSubmitting) return;
+                    const trimmed = feedbackMessage.trim();
+                    if (!trimmed) {
+                      setFeedbackError('Tuliskan penyampaian atau pendapat Anda terlebih dahulu.');
+                      return;
+                    }
+                    setFeedbackError(null);
+                    setFeedbackSubmitting(true);
+                    try {
+                      const res = await onSubmitFeedback({
+                        id: submittedFeedback?.id,
+                        examId: submittedSummary.examId,
+                        resultId: submittedSummary.id,
+                        namaSiswa: submittedSummary.namaSiswa,
+                        noPeserta: submittedSummary.noPeserta,
+                        kelas: submittedSummary.kelas,
+                        mataPelajaran: submittedSummary.mataPelajaran,
+                        judulUjian: submittedSummary.judulUjian,
+                        rating: feedbackRating,
+                        kategori: feedbackCategory,
+                        tujuan: feedbackRecipient,
+                        pesan: trimmed,
+                      });
+                      setSubmittedFeedback(res.feedback);
+                      setFeedbackSyncState(
+                        res.outcome.queued && !res.outcome.syncedToCloud ? 'queued' : 'synced'
+                      );
+                      setIsEditingFeedback(false);
+                    } catch (err) {
+                      setFeedbackError(
+                        err instanceof Error && err.message
+                          ? err.message
+                          : 'Gagal mengirim pendapat. Silakan coba lagi.'
+                      );
+                    } finally {
+                      setFeedbackSubmitting(false);
+                    }
+                  }}
+                  className="mt-4 space-y-4"
+                >
+                  {/* Rating Stars */}
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <span className="text-xs font-semibold text-slate-800">
+                        Penilaian Pengalaman Ujian
+                      </span>
+                      <span className="text-xs font-semibold text-emerald-800">
+                        {feedbackRating}/5 &middot; {RATING_LABELS[feedbackRating]}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5" role="group" aria-label="Rating ujian 1 sampai 5 bintang">
+                      {[1, 2, 3, 4, 5].map((star) => {
+                        const active = star <= feedbackRating;
+                        return (
+                          <button
+                            key={star}
+                            type="button"
+                            data-testid={`feedback-star-${star}`}
+                            onClick={() => setFeedbackRating(star)}
+                            aria-label={`Beri rating ${star} bintang`}
+                            aria-pressed={feedbackRating === star}
+                            className={`btn-press min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border transition-colors ${
+                              active
+                                ? 'border-amber-400/70 bg-amber-400/20 text-amber-600'
+                                : 'border-white/75 bg-white/60 text-slate-400 hover:bg-white'
+                            }`}
+                          >
+                            <Star className={`h-5 w-5 ${active ? 'fill-amber-400 text-amber-500' : ''}`} />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Category & Recipient Row */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        htmlFor="student-feedback-category"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        Topik Penyampaian
+                      </label>
+                      <select
+                        id="student-feedback-category"
+                        value={feedbackCategory}
+                        onChange={(e) => setFeedbackCategory(e.target.value)}
+                        className="glass-input w-full rounded-xl px-3 py-2 text-xs font-medium text-slate-900"
+                      >
+                        {FEEDBACK_CATEGORIES.map((cat) => (
+                          <option key={cat} value={cat}>
+                            {cat}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="student-feedback-recipient"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        Ditujukan Kepada
+                      </label>
+                      <select
+                        id="student-feedback-recipient"
+                        value={feedbackRecipient}
+                        onChange={(e) =>
+                          setFeedbackRecipient(e.target.value as StudentFeedbackRecipient)
+                        }
+                        className="glass-input w-full rounded-xl px-3 py-2 text-xs font-medium text-slate-900"
+                      >
+                        {FEEDBACK_RECIPIENTS.map((rec) => (
+                          <option key={rec.value} value={rec.value}>
+                            {rec.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Message Input */}
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label
+                        htmlFor="student-feedback-message"
+                        className="block text-xs font-semibold text-slate-800"
+                      >
+                        Pendapat, Kesan, atau Masukan Anda
+                      </label>
+                      <span className="font-mono-tabular text-[11px] text-slate-500">
+                        {feedbackMessage.length}/{MAX_FEEDBACK_MESSAGE_LENGTH}
+                      </span>
+                    </div>
+                    <textarea
+                      id="student-feedback-message"
+                      data-testid="student-feedback-textarea"
+                      rows={3}
+                      maxLength={MAX_FEEDBACK_MESSAGE_LENGTH}
+                      value={feedbackMessage}
+                      onChange={(e) => {
+                        setFeedbackMessage(e.target.value);
+                        if (feedbackError) setFeedbackError(null);
+                      }}
+                      placeholder="Contoh: Soal nomor 4 sangat jelas, atau saran agar tampilan aplikasi semakin nyaman..."
+                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-xs text-slate-900"
+                    />
+                  </div>
+
+                  {feedbackError && (
+                    <p
+                      role="alert"
+                      className="rounded-xl border border-red-300/70 bg-red-500/10 px-3 py-2 text-xs font-semibold text-red-800"
+                    >
+                      {feedbackError}
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    {isEditingFeedback && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsEditingFeedback(false);
+                          setFeedbackError(null);
+                        }}
+                        className="btn-press min-h-[40px] rounded-xl border border-white/75 bg-white/70 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-white whitespace-nowrap"
+                      >
+                        Batal
+                      </button>
+                    )}
+                    <button
+                      type="submit"
+                      data-testid="student-feedback-submit-btn"
+                      disabled={feedbackSubmitting}
+                      className="btn-press min-h-[40px] inline-flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      <span>
+                        {feedbackSubmitting
+                          ? 'Mengirim Pendapat...'
+                          : isEditingFeedback
+                            ? 'Perbarui & Sinkronkan'
+                            : `Kirim ke ${feedbackRecipient}`}
+                      </span>
+                    </button>
+                  </div>
+                </form>
+              )}
+            </section>
+          )}
         </main>
       </>
     );

@@ -38,6 +38,7 @@ const ENTITY_OPTIONS: Array<'ALL' | SyncLogEntity> = [
   'Jadwal',
   'Hasil Ujian',
   'Pengawasan',
+  'Umpan Balik',
   'Sistem',
 ];
 

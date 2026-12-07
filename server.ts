@@ -163,6 +163,36 @@ const QUESTION_ARRAY_SCHEMA: Schema = {
         type: Type.STRING,
         description: 'Penjelasan singkat 1 kalimat dalam bahasa yang sama dengan bahasa soal',
       },
+      stemImageBoxes: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.ARRAY,
+          items: { type: Type.NUMBER },
+        },
+        description:
+          'Khusus input GAMBAR/FOTO/PDF: koordinat bounding box [ymin, xmin, ymax, xmax] skala 0-1000 untuk setiap gambar/diagram/grafik/ilustrasi visual yang ada di dalam PERTANYAAN soal ini (kosong [] bila pertanyaan hanya teks). Pasangkan dengan tag <img src="__CBT_VIS_STEM_0__"> di pertanyaanHtml.',
+      },
+      optionImageBoxes: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            optionIndex: {
+              type: Type.INTEGER,
+              description: 'Indeks opsi 0-based: 0=A, 1=B, 2=C, 3=D, 4=E',
+            },
+            box: {
+              type: Type.ARRAY,
+              items: { type: Type.NUMBER },
+              description:
+                'Koordinat [ymin, xmin, ymax, xmax] skala 0-1000 area gambar/diagram yang berada pada pilihan jawaban tersebut',
+            },
+          },
+          required: ['optionIndex', 'box'],
+        },
+        description:
+          'Khusus input GAMBAR/FOTO/PDF: koordinat bounding box gambar/diagram/bentuk/simbol visual yang berada di dalam PILIHAN JAWABAN (opsi A..E). Pasangkan optionIndex=0 dengan <img src="__CBT_VIS_OPT_0__"> pada opsi[0], dst.',
+      },
     },
     required: ['tipe', 'pertanyaanHtml', 'opsi', 'kunciJawaban'],
   },
@@ -735,7 +765,8 @@ app.post('/api/gemini/parse-questions', async (req, res) => {
       formatHint +
       'ATURAN BAHASA WAJIB: Pertahankan 100% bahasa asli, ejaan, aksara, diakritik, harakat Arab, dan tanda baca pada pertanyaanHtml dan opsi — DILARANG menerjemahkan soal ke bahasa lain. Untuk paragraf/tabel berbahasa RTL (Arab, Urdu, Ibrani), pertahankan atau tambahkan atribut dir="rtl" pada tag <p>/<div dir="rtl">. ' +
       'Anda mampu membaca soal dari: HTML Microsoft Word (<ol>/<li>, nested list, tabel tata letak 2 kolom), Excel/CSV/TSV berbentuk tabel dengan header bahasa apa pun, PDF teks maupun foto/scan dokumen, Markdown, JSON/XML, RTF, hingga teks mentah dengan penomoran Latin (1., (1), Question 1), Arab-Indik (١., ٢.), CJK (第1题, 1、), atau tanpa penomoran, opsi sebaris/bertingkat (A./B./C., أ./ب./ج., ١./٢./٣., ア/イ/ウ), kunci jawaban di akhir dokumen (Kunci Jawaban / Answer Key / مفتاح الإجابة / 答案), maupun tanda bintang/bold. ' +
-      'Selalu pertahankan HTML tabel DATA soal (<table>, <thead>, <tbody>, <tr>, <th>, <td>), tag gambar (<img src="__CBT_IMG_...">), dan <b>/<strong>/<i>/<sub>/<sup>. ' +
+      'Selalu pertahankan HTML tabel DATA soal (<table>, <thead>, <tbody>, <tr>, <th>, <td>), tag gambar (<img src="__CBT_IMG_...">) baik pada pertanyaanHtml MAUPUN di dalam elemen array opsi[], serta <b>/<strong>/<i>/<sub>/<sup>. ' +
+      'Jika input berupa GAMBAR/FOTO/SCAN dan terdapat gambar/diagram/ilustrasi/grafik baik pada bagian soal maupun di dalam pilihan jawaban A–E, deteksi koordinat bounding box [ymin, xmin, ymax, xmax] (skala 0–1000) pada stemImageBoxes dan optionImageBoxes agar sistem otomatis memotong gambar ke masing-masing soal/opsi! ' +
       'Opsi jawaban WAJIB bersih tanpa awalan (hapus A./B./أ./ب./1./Ａ.) dan dipetakan berurutan menjadi opsi[0]=A, opsi[1]=B, opsi[2]=C, opsi[3]=D, opsi[4]=E. Konversikan huruf kunci non-Latin ke huruf indeks kanonik A..E (misal أ→A, ب→B, ج→C, د→D, هـ→E), atau ["Benar"]/["Salah"] untuk tipe True-False/Benar-Salah/صواب-خطأ/Vrai-Faux. Tulis pembahasan dalam bahasa yang sama dengan bahasa soal.';
 
     const allExtracted: ParsedQuestionDraft[] = [];
@@ -759,9 +790,10 @@ app.post('/api/gemini/parse-questions', async (req, res) => {
 Aturan wajib:
 1. Pertahankan BAHASA ASLI dokumen (Indonesia, Inggris, Arab berharakat, CJK, Eropa, atau campuran) tanpa menerjemahkannya; gunakan dir="rtl" pada <p dir="rtl"> untuk teks Arab/RTL.
 2. Gunakan gambar halaman sebagai acuan visual (tata letak 2 kolom, tabel, rumus pecahan, grafik, atau aksara non-Latin), dan gunakan teks dokumen di bawah untuk akurasi ejaan.
-3. Rekonstruksi tabel data soal ke HTML <table><thead>...<tbody>...</table>. Pertahankan gambar inline (<img src="__CBT_IMG_...">) dan <sub>/<sup>.
-4. Pisahkan tiap soal menjadi objek terpisah, bersihkan opsi dari prefix apa pun (A./B./C./أ./ب./1.), petakan berurutan opsi[0]=A..opsi[4]=E, klasifikasikan tipe secara akurat ("PG", "PG_KOMPLEKS", "BENAR_SALAH", "ESAI").
-5. ${
+3. Rekonstruksi tabel data soal ke HTML <table><thead>...<tbody>...</table>. Pertahankan gambar inline (<img src="__CBT_IMG_...">) di pertanyaanHtml MAUPUN di dalam opsi[] serta <sub>/<sup>.
+4. DETEKSI GAMBAR PADA SOAL & PILIHAN JAWABAN: Jika pada gambar halaman terdapat diagram/ilustrasi/foto/bangun datar/grafik di bagian soal, isi stemImageBoxes (array koordinat [ymin, xmin, ymax, xmax] 0-1000) dan sisipkan <img src="__CBT_VIS_STEM_0__"> di pertanyaanHtml. Jika gambar terdapat pada pilihan jawaban (A/B/C/D/E), isi optionImageBoxes ({ optionIndex: 0..4, box: [ymin, xmin, ymax, xmax] }) dan sisipkan <img src="__CBT_VIS_OPT_0__"> (sesuai optionIndex) ke opsi[optionIndex] tanpa prefix A./B.! Jangan crop paragraf teks biasa.
+5. Pisahkan tiap soal menjadi objek terpisah, bersihkan opsi dari prefix apa pun (A./B./C./أ./ب./1.), petakan berurutan opsi[0]=A..opsi[4]=E, klasifikasikan tipe secara akurat ("PG", "PG_KOMPLEKS", "BENAR_SALAH", "ESAI").
+6. ${
               autoSolveMissingKeys
                 ? 'Ekstrak kunci jawaban jika tertera (ubah penanda non-Latin seperti أ/ب/ج/د ke indeks kanonik A/B/C/D atau True/صحيح→Benar, False/خطأ→Salah), atau analisis soal secara cermat untuk mengisi kunciJawaban yang tepat beserta pembahasan 1 kalimat dalam bahasa soal dan tingkat kesulitan.'
                 : 'Ekstrak kunci jawaban jika tertulis di dokumen atau gambar dan petakan tepat ke huruf indeks A..E atau Benar/Salah.'
@@ -793,8 +825,8 @@ ${chunks[0]}`,
 Aturan wajib:
 1. Pertahankan 100% BAHASA & AKSARA ASLI soal dan opsi (Indonesia, Inggris, Arab berharakat, Jawa/Sunda, Mandarin/Jepang/Korea, Eropa, dll) — JANGAN diterjemahkan! Gunakan <p dir="rtl"> untuk paragraf Arab/RTL.
 2. Deteksi soal dalam format & bahasa apa saja: bernomor (1., (1), 1), Soal 1, Question 1, ١., 第1题), TIDAK bernomor/paragraf terpisah, tabel spreadsheet/Excel/HTML berbahasa apa pun, daftar Word <ol>/<li>, opsi vertikal maupun sebaris ("A. ... B. ...", "أ. ... ب. ..."), hingga format Benar/Salah (True/False, صواب/خطأ, Vrai/Faux) atau Esai/Uraian.
-3. Pertahankan seluruh tag HTML tabel DATA soal (<table>...</table>), gambar (<img src="__CBT_IMG_...">), bacaan stimulus, daftar pernyataan di badan soal, harakat Arab, serta <sub>/<sup> di dalam pertanyaanHtml! JANGAN ubah placeholder __CBT_IMG_N__.
-4. Jika ada tabel tata letak khusus opsi atau kolom spreadsheet opsi, ekstrak menjadi array opsi bersih (tanpa huruf/angka awalan A./B./أ./ب./1.) dan hapus opsi tersebut dari pertanyaanHtml.
+3. Pertahankan seluruh tag HTML tabel DATA soal (<table>...</table>), gambar (<img src="__CBT_IMG_...">) baik di dalam pertanyaanHtml MAUPUN di dalam opsi[] jika opsi mengandung gambar/tabel, bacaan stimulus, daftar pernyataan di badan soal, harakat Arab, serta <sub>/<sup>! JANGAN ubah placeholder __CBT_IMG_N__.
+4. Jika ada tabel tata letak khusus opsi atau kolom spreadsheet opsi, ekstrak menjadi array opsi bersih (tanpa huruf/angka awalan A./B./أ./ب./1., namun TETAP pertahankan <img src="__CBT_IMG_..."> atau <sub>/<sup> di dalam opsi) dan hapus opsi tersebut dari pertanyaanHtml.
 5. Jika ada bagian Kunci Jawaban di akhir dokumen (Kunci Jawaban / Answer Key / مفتاح الإجابة / 答案) atau kolom Kunci pada tabel, cocokkan ke soal terkait dan JANGAN jadikan bagian Kunci sebagai soal terpisah.
 6. Klasifikasikan tipe secara akurat: "PG" (1 jawaban benar), "PG_KOMPLEKS" (>1 jawaban benar), "BENAR_SALAH" (opsi ["Benar", "Salah"]), atau "ESAI".
 7. ${
@@ -845,9 +877,13 @@ ${chunkText}`;
 Aturan:
 1. Pertahankan BAHASA ASLI soal & opsi (Arab berharakat, Inggris, Mandarin, Jepang, Korea, Eropa, Indonesia, atau daerah) — JANGAN diterjemahkan! Gunakan <p dir="rtl"> untuk teks Arab/RTL.
 2. Jika terdapat tabel pada gambar, rekonstruksi menjadi tag HTML <table><thead>...<tbody>...</table> yang rapi di dalam pertanyaanHtml.
-3. Pertahankan aksara non-Latin, harakat, rumus, pecahan, pangkat (<sup>/<sub>), dan tanda baca secara akurat.
-4. Pisahkan setiap butir soal (meski 2 kolom, bertabel, tulisan tangan, atau ketikan), bersihkan opsi dari prefix (A./B./أ./ب./1.) dan petakan berurutan ke opsi[0]=A..opsi[4]=E, deteksi tipe (PG, PG_KOMPLEKS, BENAR_SALAH, ESAI).
-5. ${
+3. DETEKSI GAMBAR PADA SOAL & PILIHAN JAWABAN (WAJIB):
+   - Jika terdapat gambar, diagram, grafik, ilustrasi, bangun geometri, rangkaian listrik, peta, atau gambar alat pada BAGIAN PERTANYAAN soal: masukkan koordinat ketat [ymin, xmin, ymax, xmax] (skala 0–1000) gambar tersebut ke stemImageBoxes dan sisipkan <img src="__CBT_VIS_STEM_0__"> (indeks 0, 1, dst) pada posisi yang sesuai di pertanyaanHtml.
+   - Jika terdapat gambar, diagram, grafik, simbol visual, atau foto di dalam PILIHAN JAWABAN (opsi A/B/C/D/E): masukkan { optionIndex: 0..4, box: [ymin, xmin, ymax, xmax] } (0=A, 1=B, dst; koordinat tepat melingkupi gambar opsi tanpa teks huruf "A."/"B." jika terpisah) ke optionImageBoxes dan sisipkan <img src="__CBT_VIS_OPT_0__"> (sesuai optionIndex) di opsi[optionIndex] bersama keterangan teksnya bila ada.
+   - Jangan mengisi stemImageBoxes/optionImageBoxes untuk teks paragraf biasa tanpa gambar/diagram.
+4. Pertahankan aksara non-Latin, harakat, rumus, pecahan, pangkat (<sup>/<sub>), dan tanda baca secara akurat.
+5. Pisahkan setiap butir soal (meski 2 kolom, bertabel, tulisan tangan, atau ketikan), bersihkan opsi dari prefix (A./B./أ./ب./1.) dan petakan berurutan ke opsi[0]=A..opsi[4]=E, deteksi tipe (PG, PG_KOMPLEKS, BENAR_SALAH, ESAI).
+6. ${
                   autoSolveMissingKeys
                     ? 'Jika kunci jawaban tidak tertulis pada gambar, kerjakan soal secara teliti untuk mengisi kunciJawaban terbaik (huruf indeks kanonik A..E atau Benar/Salah) beserta pembahasan 1 kalimat dalam bahasa soal dan tingkat kesulitan.'
                     : 'Ekstrak kunci jawaban jika tertera pada gambar dan petakan tepat ke huruf indeks A..E atau Benar/Salah.'
@@ -879,13 +915,15 @@ Aturan:
 
     // Store tokenized placeholder form in cache when assets came from client so cache stays light & reusable
     const cacheQuestions =
-      Object.keys(clientAssets || {}).length > 0
+      Object.keys(mergedAssets).length > 0
         ? allExtracted.map((q) => {
             let html = q.pertanyaanHtml;
+            let tokenizedOpsi = Array.isArray(q.opsi) ? [...q.opsi] : [];
             for (const [tok, uri] of Object.entries(mergedAssets)) {
               html = html.split(uri).join(tok);
+              tokenizedOpsi = tokenizedOpsi.map((o) => o.split(uri).join(tok));
             }
-            return { ...q, pertanyaanHtml: html };
+            return { ...q, pertanyaanHtml: html, opsi: tokenizedOpsi };
           })
         : allExtracted;
 
@@ -1047,23 +1085,24 @@ app.post('/api/gemini/enhance-questions', async (req, res) => {
       const slice = questions.slice(offset, offset + chunkSize);
       const combinedAssets: Record<string, string> = {};
       let imgCounter = 0;
-      const sanitizedForAi = slice.map((q, idx) => {
-        const { cleanedHtml, assets } = tokenizeDataImages(q.pertanyaanHtml || '');
-        let remappedHtml = stripHtmlBoilerplateForAi(cleanedHtml);
+      const remapFragment = (rawFragment: string): string => {
+        const { cleanedHtml, assets } = tokenizeDataImages(rawFragment || '');
+        let remapped = stripHtmlBoilerplateForAi(cleanedHtml);
         for (const [oldTok, uri] of Object.entries(assets)) {
           const newTok = `__CBT_IMG_${imgCounter++}__`;
           combinedAssets[newTok] = uri;
-          remappedHtml = remappedHtml.split(oldTok).join(newTok);
+          remapped = remapped.split(oldTok).join(newTok);
         }
-        return {
-          index: offset + idx + 1,
-          tipe: q.tipe,
-          pertanyaanHtml: remappedHtml,
-          opsi: q.opsi,
-          kunciJawaban: q.kunciJawaban,
-          bobot: q.bobot,
-        };
-      });
+        return remapped;
+      };
+      const sanitizedForAi = slice.map((q, idx) => ({
+        index: offset + idx + 1,
+        tipe: q.tipe,
+        pertanyaanHtml: remapFragment(q.pertanyaanHtml || ''),
+        opsi: Array.isArray(q.opsi) ? q.opsi.map((opt) => remapFragment(opt || '')) : [],
+        kunciJawaban: q.kunciJawaban,
+        bobot: q.bobot,
+      }));
 
       const promptText = `Mata Pelajaran: ${mataPelajaran}
 Tugas Penyempurnaan AI: ${actionPromptMap[action] || actionPromptMap.solve_keys}

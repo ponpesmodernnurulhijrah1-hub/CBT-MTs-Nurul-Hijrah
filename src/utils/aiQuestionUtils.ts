@@ -1,5 +1,10 @@
 import type { QuestionType } from '../types/cbt';
-import type { ParsedQuestionDraft } from './questionParser';
+import type {
+  ParsedQuestionDraft,
+  VisionImageCrops,
+  VisionOptionImageBox,
+} from './questionParser';
+import { getOptionLetter } from './examLogic.ts';
 import {
   fetchAiJsonWithRetry,
   formatAiConnectionError,
@@ -13,6 +18,7 @@ import {
   isMultilingualBooleanOptionPair,
   isPredominantlyRtl,
   normalizeMultilingualQuestionType,
+  normalizeOptionMarkerToLatin,
   stripMultilingualOptionPrefix,
 } from './multilingualQuestionHelpers.ts';
 
@@ -613,9 +619,111 @@ function normalizeDifficulty(raw: unknown): 'Mudah' | 'Sedang' | 'Sulit' | undef
   return undefined;
 }
 
+export function parseNormalizedBoundingBox(
+  raw: unknown
+): [number, number, number, number] | null {
+  if (!Array.isArray(raw) || raw.length < 4) return null;
+  const nums = raw.slice(0, 4).map((v) => Number(v));
+  if (nums.some((n) => !Number.isFinite(n))) return null;
+  const ymin = Math.max(0, Math.min(1000, Math.min(nums[0], nums[2])));
+  const ymax = Math.max(0, Math.min(1000, Math.max(nums[0], nums[2])));
+  const xmin = Math.max(0, Math.min(1000, Math.min(nums[1], nums[3])));
+  const xmax = Math.max(0, Math.min(1000, Math.max(nums[1], nums[3])));
+  if (ymax - ymin < 8 || xmax - xmin < 8) return null;
+  return [ymin, xmin, ymax, xmax];
+}
+
+export function clampVisionCropPixelRect(
+  box: [number, number, number, number],
+  naturalWidth: number,
+  naturalHeight: number,
+  padRatio = 0.015
+): { sx: number; sy: number; sw: number; sh: number } {
+  const safeW = Math.max(1, Math.round(naturalWidth));
+  const safeH = Math.max(1, Math.round(naturalHeight));
+  const [ymin, xmin, ymax, xmax] = box;
+  const normH = Math.max(8, ymax - ymin);
+  const normW = Math.max(8, xmax - xmin);
+  const padY = Math.round((normH / 1000) * safeH * padRatio + safeH * 0.004);
+  const padX = Math.round((normW / 1000) * safeW * padRatio + safeW * 0.004);
+
+  const sx = Math.max(0, Math.floor((xmin / 1000) * safeW) - padX);
+  const sy = Math.max(0, Math.floor((ymin / 1000) * safeH) - padY);
+  const ex = Math.min(safeW, Math.ceil((xmax / 1000) * safeW) + padX);
+  const ey = Math.min(safeH, Math.ceil((ymax / 1000) * safeH) + padY);
+
+  return {
+    sx,
+    sy,
+    sw: Math.max(1, ex - sx),
+    sh: Math.max(1, ey - sy),
+  };
+}
+
+export function stripUnresolvedVisionPlaceholders(html: string): string {
+  if (!html) return '';
+  return html
+    .replace(/<p[^>]*>\s*<img\b[^>]*__CBT_VIS_(?:STEM|OPT)_[^>]*>\s*<\/p>/gi, '')
+    .replace(/<img\b[^>]*__CBT_VIS_(?:STEM|OPT)_[^>]*>/gi, '')
+    .replace(/__CBT_VIS_(?:STEM|OPT)_\d+(?:_\d+)?__/g, '')
+    .trim();
+}
+
+export function cleanVisionPlaceholdersFromDrafts(
+  drafts: ParsedQuestionDraft[]
+): ParsedQuestionDraft[] {
+  return drafts.map((d) => {
+    const cleanStem = stripUnresolvedVisionPlaceholders(d.pertanyaanHtml);
+    const cleanOpsi = Array.isArray(d.opsi)
+      ? d.opsi.map((o) => stripUnresolvedVisionPlaceholders(o))
+      : [];
+    const next: ParsedQuestionDraft = {
+      tipe: d.tipe,
+      pertanyaanHtml: cleanStem || '<p>(Soal bergambar)</p>',
+      opsi: cleanOpsi,
+      kunciJawaban: d.kunciJawaban,
+      bobot: d.bobot,
+      ...(d.pembahasan ? { pembahasan: d.pembahasan } : {}),
+      ...(d.kesulitan ? { kesulitan: d.kesulitan } : {}),
+    };
+    return next;
+  });
+}
+
+function normalizeStemImageBoxes(raw: unknown): Array<[number, number, number, number]> {
+  if (!Array.isArray(raw)) return [];
+  const boxes: Array<[number, number, number, number]> = [];
+  for (const entry of raw) {
+    const parsed = parseNormalizedBoundingBox(entry);
+    if (parsed) boxes.push(parsed);
+  }
+  return boxes;
+}
+
+function normalizeOptionImageBoxes(raw: unknown): VisionOptionImageBox[] {
+  if (!Array.isArray(raw)) return [];
+  const out: VisionOptionImageBox[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    let optIdx = Number(rec.optionIndex);
+    if (!Number.isInteger(optIdx) || optIdx < 0 || optIdx > 4) {
+      const latin = normalizeOptionMarkerToLatin(String(rec.optionIndex ?? ''), true);
+      if (!latin) continue;
+      optIdx = latin.charCodeAt(0) - 65;
+    }
+    if (optIdx < 0 || optIdx > 4) continue;
+    const box = parseNormalizedBoundingBox(rec.box);
+    if (!box) continue;
+    out.push({ optionIndex: optIdx, box });
+  }
+  return out;
+}
+
 /**
  * Normalizes AI-returned question objects into strict CBT `ParsedQuestionDraft` items,
- * restoring any tokenized data-URL images along the way while preserving source language and RTL direction.
+ * restoring any tokenized data-URL images along the way while preserving source language and RTL direction,
+ * and preserving normalized Vision bounding-box crops for question stems and options A–E.
  */
 export function normalizeAiQuestions(
   rawItems: unknown[],
@@ -629,10 +737,21 @@ export function normalizeAiQuestions(
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
 
-    const rawBody = String(obj.pertanyaanHtml || obj.pertanyaan || '').trim();
-    if (!rawBody) continue;
+    const stemBoxes = normalizeStemImageBoxes(obj.stemImageBoxes);
+    const optionBoxes = normalizeOptionImageBoxes(obj.optionImageBoxes);
 
-    const restoredBody = restoreDataImages(rawBody, assets);
+    const rawBody = String(obj.pertanyaanHtml || obj.pertanyaan || '').trim();
+    if (!rawBody && stemBoxes.length === 0) continue;
+
+    let restoredBody = restoreDataImages(rawBody, assets);
+    for (let k = 0; k < stemBoxes.length; k++) {
+      const token = `__CBT_VIS_STEM_${k}__`;
+      if (!restoredBody.includes(token)) {
+        const imgTag = `<p><img src="${token}" alt="Gambar Soal ${k + 1}" /></p>`;
+        restoredBody = restoredBody ? `${restoredBody}\n${imgTag}` : imgTag;
+      }
+    }
+
     let pertanyaanHtml: string;
     if (/<[a-z][\s\S]*>/i.test(restoredBody)) {
       pertanyaanHtml =
@@ -643,18 +762,42 @@ export function normalizeAiQuestions(
       pertanyaanHtml = `<p${isPredominantlyRtl(restoredBody) ? ' dir="rtl"' : ''}>${restoredBody}</p>`;
     }
 
-    const rawOpsiList = Array.isArray(obj.opsi)
-      ? obj.opsi.map((opt) => cleanOptionText(restoreDataImages(String(opt || ''), assets))).filter(Boolean)
-      : [];
-    const rawKeyStrings = expandKeyTokens(obj.kunciJawaban);
+    const rawArray = Array.isArray(obj.opsi) ? obj.opsi : [];
+    const maxOptBoxIdx =
+      optionBoxes.length > 0 ? Math.max(...optionBoxes.map((b) => b.optionIndex)) : -1;
+    const slotCount = Math.min(5, Math.max(rawArray.length, maxOptBoxIdx + 1));
+    const alignedOpsi: string[] = [];
 
-    const tipe = normalizeQuestionType(obj.tipe, rawOpsiList, rawKeyStrings);
+    for (let oi = 0; oi < slotCount; oi++) {
+      let optHtml = cleanOptionText(restoreDataImages(String(rawArray[oi] ?? ''), assets));
+      const matchingBoxes = optionBoxes.filter((b) => b.optionIndex === oi);
+      if (matchingBoxes.length > 0) {
+        const token = `__CBT_VIS_OPT_${oi}__`;
+        if (!optHtml.includes(token)) {
+          const imgTag = `<img src="${token}" alt="Gambar Pilihan ${getOptionLetter(oi)}" />`;
+          optHtml = optHtml ? `${optHtml} ${imgTag}` : imgTag;
+        }
+      }
+      alignedOpsi.push(optHtml);
+    }
+
+    // Trim only trailing empty slots so option index alignment stays exact (even if an earlier option is image-only)
+    while (alignedOpsi.length > 0 && !alignedOpsi[alignedOpsi.length - 1]) {
+      alignedOpsi.pop();
+    }
+    const rawOpsiList = alignedOpsi.filter((o, i) => Boolean(o) || i < slotCount - 1).map((o) => o || '');
+    const cleanedNonEmptyOpsi = rawOpsiList.every(Boolean)
+      ? rawOpsiList
+      : rawOpsiList.filter((o) => Boolean(o));
+
+    const rawKeyStrings = expandKeyTokens(obj.kunciJawaban);
+    const tipe = normalizeQuestionType(obj.tipe, cleanedNonEmptyOpsi, rawKeyStrings);
     const opsi =
       tipe === 'BENAR_SALAH'
         ? ['Benar', 'Salah']
         : tipe === 'ESAI'
           ? []
-          : rawOpsiList;
+          : cleanedNonEmptyOpsi;
     const kunciJawaban = normalizeKeys(obj.kunciJawaban, tipe, opsi);
     const bobotNum = Number(obj.bobot);
     const bobot =
@@ -670,6 +813,16 @@ export function normalizeAiQuestions(
         : undefined;
     const kesulitan = normalizeDifficulty(obj.kesulitan);
 
+    const visionImageCrops: VisionImageCrops | undefined =
+      stemBoxes.length > 0 || (optionBoxes.length > 0 && (tipe === 'PG' || tipe === 'PG_KOMPLEKS'))
+        ? {
+            ...(stemBoxes.length > 0 ? { stem: stemBoxes } : {}),
+            ...(optionBoxes.length > 0 && (tipe === 'PG' || tipe === 'PG_KOMPLEKS')
+              ? { options: optionBoxes }
+              : {}),
+          }
+        : undefined;
+
     results.push({
       tipe,
       pertanyaanHtml,
@@ -678,6 +831,7 @@ export function normalizeAiQuestions(
       bobot,
       ...(pembahasan ? { pembahasan } : {}),
       ...(kesulitan ? { kesulitan } : {}),
+      ...(visionImageCrops ? { visionImageCrops } : {}),
     });
   }
 

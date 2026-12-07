@@ -25,6 +25,7 @@ import {
   Eye,
   EyeOff,
   History,
+  MessageSquare,
 } from 'lucide-react';
 import type {
   AdminAccount,
@@ -33,6 +34,7 @@ import type {
   ExamSchedule,
   LiveStreamSession,
   Question,
+  StudentFeedback,
   SubjectItem,
   SyncLogEntry,
   SyncStatusInfo,
@@ -42,6 +44,7 @@ import { SyncStatusIndicator } from './SyncStatusIndicator';
 import { printPrivacySafeTeacherDirectory } from '../utils/exportHelpers';
 import { hashCredential } from '../utils/crypto';
 import { getTeacherSubjects } from '../utils/storeSyncUtils';
+import { countUnreadFeedbacksForRole } from '../utils/feedbackUtils';
 import { retryLazyImport } from '../utils/connectionUtils';
 import { useActiveMotionFlag, useLiquidMorphPill, useTabSlideDirection } from '../hooks/useLiquidMotion';
 
@@ -64,6 +67,9 @@ const ResultsPanel = lazy(() =>
 const SmartImportPanel = lazy(() =>
   retryLazyImport(() => import('./SmartImportPanel').then((m) => ({ default: m.SmartImportPanel })))
 );
+const FeedbackInboxPanel = lazy(() =>
+  retryLazyImport(() => import('./FeedbackInboxPanel').then((m) => ({ default: m.FeedbackInboxPanel })))
+);
 const SyncLogsPanel = lazy(() =>
   retryLazyImport(() => import('./SyncLogsPanel').then((m) => ({ default: m.SyncLogsPanel })))
 );
@@ -83,6 +89,7 @@ export type AdminTab =
   | 'ai-import'
   | 'monitoring'
   | 'rekap'
+  | 'umpan-balik'
   | 'log-sinkron';
 
 const ADMIN_TAB_ORDER: readonly AdminTab[] = [
@@ -94,6 +101,7 @@ const ADMIN_TAB_ORDER: readonly AdminTab[] = [
   'ai-import',
   'monitoring',
   'rekap',
+  'umpan-balik',
   'log-sinkron',
 ];
 
@@ -107,6 +115,7 @@ interface AdminPortalProps {
   exams: ExamSchedule[];
   results: ExamResult[];
   liveStreams: LiveStreamSession[];
+  feedbacks?: StudentFeedback[];
   onAuthenticate: (username: string, password: string) => Promise<AdminAccount | null>;
   onAddSubject: (nama: string, kode: string) => Promise<unknown>;
   onUpdateSubject: (id: string, nama: string, kode: string) => Promise<void>;
@@ -145,6 +154,10 @@ interface AdminPortalProps {
   onSendProctorWarning: (sessionId: string, msg: string) => Promise<void>;
   onUpdateEssayScore: (resultId: string, essayPercent: number, finalScore: number) => Promise<void>;
   onDeleteResult: (resultId: string) => Promise<void>;
+  onMarkFeedbackRead?: (id: string) => Promise<void>;
+  onMarkAllFeedbacksRead?: (ids: string[]) => Promise<void>;
+  onReplyFeedback?: (id: string, replyText: string) => Promise<void>;
+  onDeleteFeedback?: (id: string) => Promise<void>;
   activeTab?: AdminTab;
   onActiveTabChange?: (tab: AdminTab) => void;
   onOpenGoogleSheets?: (targetResults: ExamResult[], defaultTitle?: string) => void;
@@ -164,6 +177,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   exams,
   results,
   liveStreams,
+  feedbacks = [],
   onAuthenticate,
   onAddSubject,
   onUpdateSubject,
@@ -186,6 +200,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   onSendProctorWarning,
   onUpdateEssayScore,
   onDeleteResult,
+  onMarkFeedbackRead,
+  onMarkAllFeedbacksRead,
+  onReplyFeedback,
+  onDeleteFeedback,
   activeTab: controlledTab,
   onActiveTabChange,
   onOpenGoogleSheets,
@@ -216,7 +234,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       : tabSlideDirection === 'backward'
         ? 'tab-slide-backward'
         : 'tab-slide-up';
-  const navMorphSignature = `${loggedAdmin?.id ?? 'out'}-${subjects.length}-${classes.length}-${teachers.length}-${questions.length}-${liveStreams.length}-${results.length}-${syncLogs.length}`;
+  const navMorphSignature = `${loggedAdmin?.id ?? 'out'}-${subjects.length}-${classes.length}-${teachers.length}-${questions.length}-${liveStreams.length}-${results.length}-${feedbacks.length}-${syncLogs.length}`;
   const mobMorph = useLiquidMorphPill(mobNavRef, loggedAdmin ? activeTab : null, navMorphSignature);
   const deskMorph = useLiquidMorphPill(deskNavRef, loggedAdmin ? activeTab : null, navMorphSignature);
 
@@ -448,6 +466,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       .filter((s) => s.status === 'aktif')
       .map((s) => `${s.namaSiswa.trim().toLowerCase()}|${s.kelas.trim().toLowerCase()}`),
   ]).size;
+  const unreadFeedbackCount = countUnreadFeedbacksForRole({
+    feedbacks,
+    role: 'admin',
+  });
 
   const navItems: Array<{
     id: AdminTab;
@@ -496,6 +518,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       label: 'Rekap Nilai Semua Mapel',
       icon: <ClipboardList className="h-4 w-4" />,
       count: results.length,
+    },
+    {
+      id: 'umpan-balik',
+      label: 'Umpan Balik Siswa',
+      icon: <MessageSquare className="h-4 w-4" />,
+      count: unreadFeedbackCount > 0 ? unreadFeedbackCount : feedbacks.length,
     },
     {
       id: 'log-sinkron',
@@ -1963,6 +1991,39 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 onUpdateEssayScore={onUpdateEssayScore}
                 onDeleteResult={onDeleteResult}
                 onOpenGoogleSheets={onOpenGoogleSheets}
+              />
+            </Suspense>
+          </div>
+        )}
+
+        {/* TAB: UMPAN BALIK & PENDAPAT SISWA */}
+        {activeTab === 'umpan-balik' && (
+          <div
+            key="umpan-balik"
+            className={tabSlideClass}
+            data-admin-tab-panel="umpan-balik"
+            data-motion-active={tabMotion.motionActive ? 'true' : undefined}
+            onAnimationEnd={tabMotion.onAnimationEnd}
+          >
+            <Suspense fallback={<PanelFallback />}>
+              <FeedbackInboxPanel
+                role="admin"
+                actorName={loggedAdmin.nama}
+                feedbacks={feedbacks}
+                subjects={subjectNames}
+                onMarkRead={async (id) => {
+                  if (onMarkFeedbackRead) await onMarkFeedbackRead(id);
+                }}
+                onMarkAllRead={async (ids) => {
+                  if (onMarkAllFeedbacksRead) await onMarkAllFeedbacksRead(ids);
+                }}
+                onReplyFeedback={async (id, replyText) => {
+                  if (onReplyFeedback) await onReplyFeedback(id, replyText);
+                }}
+                onDeleteFeedback={async (id) => {
+                  if (onDeleteFeedback) await onDeleteFeedback(id);
+                }}
+                onForceSync={onForceSync}
               />
             </Suspense>
           </div>

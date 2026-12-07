@@ -39,6 +39,7 @@ import { getOptionLetter } from '../utils/examLogic';
 import {
   chunkArray,
   chunkHtmlForAi,
+  cleanVisionPlaceholdersFromDrafts,
   escapePlainTextForHtml,
   formatSpreadsheetRowsToHtml,
   hasMeaningfulHtmlContent,
@@ -56,6 +57,7 @@ import {
 } from '../utils/connectionUtils';
 import { localVerifyAndFixDrafts } from '../utils/questionAnalysis';
 import {
+  cropVisionCropsInDraftsBrowser,
   formatRichOptionOrAnswerHtml,
   sanitizeRichHtmlForStorage,
 } from '../utils/richMediaHelpers';
@@ -637,7 +639,9 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
       .filter((f): f is File => Boolean(f));
 
     const plainClip = e.clipboardData?.getData('text/plain')?.trim() || '';
-    if (imageFiles.length > 0 && plainClip.length < 20) {
+    const htmlClip = e.clipboardData?.getData('text/html')?.trim() || '';
+    const hasRichDocumentStructure = /<(?:p|div|table|ol|ul|li|tr|td)\b/i.test(htmlClip);
+    if (imageFiles.length > 0 && plainClip.length < 20 && !hasRichDocumentStructure) {
       e.preventDefault();
       for (const f of imageFiles) {
         const img = await fileToBase64Image(f);
@@ -799,7 +803,15 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
         if (data?.modelUsed) lastModel = data.modelUsed;
         if (data?.questions && data.questions.length > 0) {
           const restored = restoreAssetsOnDrafts(data.questions, clientAssets);
-          collected.push(...restored);
+          let processedDrafts: ParsedQuestionDraft[];
+          if (reqItem.images.length > 0) {
+            setAiProgressText('Memotong & menyematkan gambar pada soal & pilihan jawaban...');
+            const sourceImageDataUrl = `data:${reqItem.images[0].mimeType};base64,${reqItem.images[0].data}`;
+            processedDrafts = await cropVisionCropsInDraftsBrowser(restored, sourceImageDataUrl);
+          } else {
+            processedDrafts = cleanVisionPlaceholdersFromDrafts(restored);
+          }
+          collected.push(...processedDrafts);
           setDrafts([...collected]);
         }
         if (data?.warning) {
@@ -889,16 +901,23 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
         }
         const batchAssets: Record<string, string> = {};
         let imgSeq = 0;
-        const compactBatch = batches[b].map((q) => {
-          const { cleanedHtml, assets } = tokenizeDataImages(q.pertanyaanHtml || '');
+        const compactFragment = (rawFragment: string): string => {
+          const { cleanedHtml, assets } = tokenizeDataImages(rawFragment || '');
           let strippedHtml = stripHtmlBoilerplateForAi(cleanedHtml);
           for (const [oldTok, uri] of Object.entries(assets)) {
             const sharedTok = `__CBT_IMG_${imgSeq++}__`;
             batchAssets[sharedTok] = uri;
             strippedHtml = strippedHtml.split(oldTok).join(sharedTok);
           }
-          return { ...q, pertanyaanHtml: strippedHtml };
-        });
+          return strippedHtml;
+        };
+        const compactBatch = batches[b].map((q) => ({
+          tipe: q.tipe,
+          pertanyaanHtml: compactFragment(q.pertanyaanHtml || ''),
+          opsi: Array.isArray(q.opsi) ? q.opsi.map((opt) => compactFragment(opt || '')) : [],
+          kunciJawaban: q.kunciJawaban,
+          bobot: q.bobot,
+        }));
 
         const result = await enhanceQuestionsWithGemini(
           {
@@ -1071,7 +1090,7 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
               </span>
             </div>
             <p className="mt-0.5 text-xs text-slate-500">
-              Ekstrak soal dalam bahasa &amp; aksara apa pun (Indonesia, Inggris, Arab RTL, Daerah, Mandarin/Jepang, Eropa) dari Word/PDF/CSV/Foto dengan tabel &amp; gambar utuh.
+              Ekstrak soal dalam bahasa &amp; aksara apa pun (Indonesia, Inggris, Arab RTL, Daerah, Mandarin/Jepang, Eropa) dari Word/PDF/CSV/Foto dengan tabel serta gambar otomatis pada soal maupun pilihan jawaban (A–E).
             </p>
           </div>
 
@@ -1219,7 +1238,9 @@ export const SmartImportPanel: React.FC<SmartImportPanelProps> = ({
                 <div className="flex items-center justify-between text-xs">
                   <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
                     <ImageIcon className="h-3.5 w-3.5 text-emerald-700" />
-                    <span>{attachedImages.length} Gambar/Halaman Scan Siap Dibaca AI Vision</span>
+                    <span>
+                      {attachedImages.length} Gambar/Halaman Scan Siap Dibaca AI Vision (Deteksi Gambar Soal &amp; Opsi A–E)
+                    </span>
                   </span>
                   <button
                     type="button"

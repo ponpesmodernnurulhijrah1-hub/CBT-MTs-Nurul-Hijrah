@@ -17,6 +17,9 @@ import {
   stripRtfToPlainText,
   formatSpreadsheetRowsToHtml,
   normalizeAiQuestions,
+  parseNormalizedBoundingBox,
+  clampVisionCropPixelRect,
+  cleanVisionPlaceholdersFromDrafts,
 } from './aiQuestionUtils';
 
 test('tokenizeDataImages & restoreDataImages preserve embedded Word base64 images cleanly', () => {
@@ -305,5 +308,48 @@ test('stripHtmlBoilerplateForAi and normalizeAiQuestions preserve Arabic RTL, ha
   assert.deepEqual(normalized[2].opsi, ['Paris', 'Sydney', 'Berlin', 'Toronto']);
   assert.deepEqual(normalized[2].kunciJawaban, ['A', 'C']);
   assert.equal(normalized[2].kesulitan, 'Sedang');
+});
+
+test('normalizeAiQuestions attaches Vision stemImageBoxes & optionImageBoxes including image-only options and computes safe pixel crops', () => {
+  assert.deepEqual(parseNormalizedBoundingBox([400, 300, 120, 80]), [120, 80, 400, 300]);
+  assert.equal(parseNormalizedBoundingBox([100, 100, 102, 200]), null); // too small/thin
+
+  const rect = clampVisionCropPixelRect([100, 200, 500, 600], 1000, 800, 0.015);
+  assert.ok(rect.sx >= 0 && rect.sy >= 0);
+  assert.ok(rect.sx + rect.sw <= 1000 && rect.sy + rect.sh <= 800);
+  assert.ok(rect.sw > 390 && rect.sh > 310);
+
+  const visionRaw = [
+    {
+      tipe: 'PG',
+      pertanyaanHtml: '<p>Perhatikan bangun berikut dan pilih jaring-jaring kubus yang tepat!</p>',
+      opsi: ['', 'Gambar B', '', ''],
+      kunciJawaban: ['C'],
+      stemImageBoxes: [[120, 150, 380, 520]],
+      optionImageBoxes: [
+        { optionIndex: 0, box: [460, 80, 620, 260] },
+        { optionIndex: 1, box: [460, 300, 620, 480] },
+        { optionIndex: 2, box: [650, 80, 810, 260] },
+        { optionIndex: 3, box: [650, 300, 810, 480] },
+      ],
+    },
+  ];
+
+  const normalized = normalizeAiQuestions(visionRaw);
+  assert.equal(normalized.length, 1);
+  assert.ok(normalized[0].pertanyaanHtml.includes('__CBT_VIS_STEM_0__'));
+  assert.equal(normalized[0].opsi.length, 4);
+  assert.ok(normalized[0].opsi[0].includes('__CBT_VIS_OPT_0__'));
+  assert.ok(normalized[0].opsi[1].includes('Gambar B'));
+  assert.ok(normalized[0].opsi[1].includes('__CBT_VIS_OPT_1__'));
+  assert.ok(normalized[0].opsi[2].includes('__CBT_VIS_OPT_2__'));
+  assert.ok(normalized[0].opsi[3].includes('__CBT_VIS_OPT_3__'));
+  assert.equal(normalized[0].visionImageCrops?.stem?.length, 1);
+  assert.equal(normalized[0].visionImageCrops?.options?.length, 4);
+
+  const cleaned = cleanVisionPlaceholdersFromDrafts(normalized);
+  assert.equal(cleaned[0].visionImageCrops, undefined);
+  assert.ok(!cleaned[0].pertanyaanHtml.includes('__CBT_VIS_STEM_0__'));
+  assert.ok(!cleaned[0].opsi[0].includes('__CBT_VIS_OPT_0__'));
 });
 

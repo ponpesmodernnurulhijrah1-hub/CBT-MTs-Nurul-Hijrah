@@ -21,6 +21,7 @@ import {
   Radio,
   Eye,
   EyeOff,
+  MessageSquare,
 } from 'lucide-react';
 import type {
   ClassItem,
@@ -28,6 +29,7 @@ import type {
   ExamSchedule,
   LiveStreamSession,
   Question,
+  StudentFeedback,
   SubjectItem,
   SyncStatusInfo,
   TeacherAccount,
@@ -35,6 +37,7 @@ import type {
 import { SyncStatusIndicator } from './SyncStatusIndicator';
 import { exportExamResultsToExcel } from '../utils/exportHelpers';
 import { getTeacherSubjects } from '../utils/storeSyncUtils';
+import { countUnreadFeedbacksForRole, getVisibleFeedbacksForRole } from '../utils/feedbackUtils';
 import { retryLazyImport } from '../utils/connectionUtils';
 import { useActiveMotionFlag, useLiquidMorphPill, useTabSlideDirection } from '../hooks/useLiquidMotion';
 import type { TeacherTab } from './TeacherTutorAssistant';
@@ -46,6 +49,7 @@ const TEACHER_TAB_ORDER: readonly TeacherTab[] = [
   'jadwal',
   'monitoring',
   'hasil',
+  'umpan-balik',
 ];
 
 const BankSoalPanel = lazy(() =>
@@ -66,6 +70,9 @@ const SmartImportPanel = lazy(() =>
 );
 const ResultsPanel = lazy(() =>
   retryLazyImport(() => import('./ResultsPanel').then((m) => ({ default: m.ResultsPanel })))
+);
+const FeedbackInboxPanel = lazy(() =>
+  retryLazyImport(() => import('./FeedbackInboxPanel').then((m) => ({ default: m.FeedbackInboxPanel })))
 );
 const TeacherTutorAssistant = lazy(() =>
   retryLazyImport(() =>
@@ -91,6 +98,7 @@ interface TeacherPortalProps {
   exams: ExamSchedule[];
   results: ExamResult[];
   liveStreams: LiveStreamSession[];
+  feedbacks?: StudentFeedback[];
   onAuthenticate: (username: string, password: string) => Promise<TeacherAccount | null>;
   onAddQuestion: (q: Omit<Question, 'id' | 'createdAt'>) => Promise<unknown>;
   onAddQuestionsBatch: (items: Array<Omit<Question, 'id' | 'createdAt'>>) => Promise<unknown>;
@@ -103,6 +111,10 @@ interface TeacherPortalProps {
   onDeleteExam: (id: string) => Promise<void>;
   onSendProctorWarning: (sessionId: string, msg: string) => Promise<void>;
   onUpdateEssayScore: (resultId: string, essayPercent: number, finalScore: number) => Promise<void>;
+  onMarkFeedbackRead?: (id: string) => Promise<void>;
+  onMarkAllFeedbacksRead?: (ids: string[]) => Promise<void>;
+  onReplyFeedback?: (id: string, replyText: string) => Promise<void>;
+  onDeleteFeedback?: (id: string) => Promise<void>;
   activeTab?: TeacherTab;
   onActiveTabChange?: (tab: TeacherTab) => void;
   externalCreateQuestionSignal?: number;
@@ -120,6 +132,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   exams,
   results,
   liveStreams,
+  feedbacks = [],
   onAuthenticate,
   onAddQuestion,
   onAddQuestionsBatch,
@@ -132,6 +145,10 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   onDeleteExam,
   onSendProctorWarning,
   onUpdateEssayScore,
+  onMarkFeedbackRead,
+  onMarkAllFeedbacksRead,
+  onReplyFeedback,
+  onDeleteFeedback,
   activeTab: controlledTab,
   onActiveTabChange,
   externalCreateQuestionSignal,
@@ -167,7 +184,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       : tabSlideDirection === 'backward'
         ? 'tab-slide-backward'
         : 'tab-slide-up';
-  const navMorphSignature = `${loggedTeacher?.id ?? 'out'}-${selectedTeacherSubject}-${questions.length}-${exams.length}-${liveStreams.length}-${results.length}`;
+  const navMorphSignature = `${loggedTeacher?.id ?? 'out'}-${selectedTeacherSubject}-${questions.length}-${exams.length}-${liveStreams.length}-${results.length}-${feedbacks.length}`;
   const mobMorph = useLiquidMorphPill(mobNavRef, loggedTeacher ? activeTab : null, navMorphSignature);
   const deskMorph = useLiquidMorphPill(deskNavRef, loggedTeacher ? activeTab : null, navMorphSignature);
 
@@ -335,6 +352,16 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   const subjectResults = results.filter((r) => r.mataPelajaran === teacherSubject);
   const subjectLiveStreams = liveStreams.filter((s) => s.mataPelajaran === teacherSubject);
   const activeLiveCount = subjectLiveStreams.filter((s) => s.status === 'aktif').length;
+  const subjectFeedbacks = getVisibleFeedbacksForRole({
+    feedbacks,
+    role: 'guru',
+    teacherSubjects: [teacherSubject],
+  });
+  const unreadFeedbackCount = countUnreadFeedbacksForRole({
+    feedbacks,
+    role: 'guru',
+    teacherSubjects: [teacherSubject],
+  });
 
   const qCounts = {
     pg: subjectQuestions.filter((q) => q.tipe === 'PG').length,
@@ -377,6 +404,12 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       label: 'Hasil Tes & Koreksi Esai',
       icon: <ClipboardCheck className="h-4 w-4" />,
       count: subjectResults.length,
+    },
+    {
+      id: 'umpan-balik',
+      label: 'Umpan Balik Siswa',
+      icon: <MessageSquare className="h-4 w-4" />,
+      count: unreadFeedbackCount > 0 ? unreadFeedbackCount : subjectFeedbacks.length,
     },
   ];
 
@@ -1062,6 +1095,39 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                 initialStatusFilter={resultsPresetStatus}
                 onUpdateEssayScore={onUpdateEssayScore}
                 onOpenGoogleSheets={onOpenGoogleSheets}
+              />
+            </Suspense>
+          </div>
+        )}
+
+        {activeTab === 'umpan-balik' && (
+          <div
+            key="umpan-balik"
+            className={tabSlideClass}
+            data-teacher-tab-panel="umpan-balik"
+            data-motion-active={tabMotion.motionActive ? 'true' : undefined}
+            onAnimationEnd={tabMotion.onAnimationEnd}
+          >
+            <Suspense fallback={<TabLoading />}>
+              <FeedbackInboxPanel
+                role="guru"
+                actorName={loggedTeacher.nama}
+                feedbacks={subjectFeedbacks}
+                subjects={subjectNames}
+                lockedSubject={teacherSubject}
+                onMarkRead={async (id) => {
+                  if (onMarkFeedbackRead) await onMarkFeedbackRead(id);
+                }}
+                onMarkAllRead={async (ids) => {
+                  if (onMarkAllFeedbacksRead) await onMarkAllFeedbacksRead(ids);
+                }}
+                onReplyFeedback={async (id, replyText) => {
+                  if (onReplyFeedback) await onReplyFeedback(id, replyText);
+                }}
+                onDeleteFeedback={async (id) => {
+                  if (onDeleteFeedback) await onDeleteFeedback(id);
+                }}
+                onForceSync={onForceSync}
               />
             </Suspense>
           </div>

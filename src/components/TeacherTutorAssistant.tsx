@@ -9,7 +9,14 @@ import {
 } from 'lucide-react';
 import { askTeacherTutorWithGemini } from '../utils/connectionUtils';
 
-export type TeacherTab = 'analitik' | 'bank-soal' | 'import' | 'jadwal' | 'monitoring' | 'hasil';
+export type TeacherTab =
+  | 'analitik'
+  | 'bank-soal'
+  | 'import'
+  | 'jadwal'
+  | 'monitoring'
+  | 'hasil'
+  | 'umpan-balik';
 
 interface TeacherTutorAssistantProps {
   onNavigateTab: (tab: TeacherTab) => void;

@@ -66,7 +66,15 @@ const PortalLoader = () => (
   </div>
 );
 
-const TEACHER_TABS: TeacherTab[] = ['analitik', 'bank-soal', 'import', 'jadwal', 'monitoring', 'hasil'];
+const TEACHER_TABS: TeacherTab[] = [
+  'analitik',
+  'bank-soal',
+  'import',
+  'jadwal',
+  'monitoring',
+  'hasil',
+  'umpan-balik',
+];
 const ADMIN_TABS: AdminTab[] = [
   'ringkasan',
   'mapel',
@@ -76,6 +84,7 @@ const ADMIN_TABS: AdminTab[] = [
   'ai-import',
   'monitoring',
   'rekap',
+  'umpan-balik',
   'log-sinkron',
 ];
 
@@ -777,6 +786,7 @@ export default function App() {
               onUpsertLiveStream={store.upsertLiveStream}
               onDeleteLiveStream={store.deleteLiveStream}
               onEnsureExamQuestions={store.ensureExamQuestionsLoaded}
+              onSubmitFeedback={store.submitStudentFeedback}
               onOpenQRInstall={() => setQrModalOpen(true)}
               onProctorWarning={(detail, kind) => emitPetActivity('proctor_warning', detail, kind)}
               externalPrefill={studentPrefill}
@@ -803,6 +813,7 @@ export default function App() {
                   exams={store.exams}
                   results={store.results}
                   liveStreams={store.liveStreams}
+                  feedbacks={store.feedbacks}
                   onAuthenticate={store.authenticateTeacher}
                   onAddQuestion={store.addQuestion}
                   onAddQuestionsBatch={store.addQuestionsBatch}
@@ -815,6 +826,12 @@ export default function App() {
                   onDeleteExam={store.deleteExamSchedule}
                   onSendProctorWarning={store.sendProctorWarning}
                   onUpdateEssayScore={store.updateResultEssayScore}
+                  onMarkFeedbackRead={(id) => store.markFeedbackRead(id, 'guru')}
+                  onMarkAllFeedbacksRead={(ids) => store.markAllFeedbacksRead(ids, 'guru')}
+                  onReplyFeedback={(id, text) =>
+                    store.replyStudentFeedback(id, text, loggedTeacher?.nama || 'Guru', 'guru')
+                  }
+                  onDeleteFeedback={store.deleteStudentFeedback}
                   activeTab={teacherTab}
                   onActiveTabChange={setTeacherTab}
                   externalCreateQuestionSignal={externalCreateQuestionSignal}
@@ -847,6 +864,7 @@ export default function App() {
                   exams={store.exams}
                   results={store.results}
                   liveStreams={store.liveStreams}
+                  feedbacks={store.feedbacks}
                   onAuthenticate={store.authenticateAdmin}
                   onAddSubject={store.addSubject}
                   onUpdateSubject={store.updateSubject}
@@ -869,6 +887,12 @@ export default function App() {
                   onSendProctorWarning={store.sendProctorWarning}
                   onUpdateEssayScore={store.updateResultEssayScore}
                   onDeleteResult={store.deleteExamResult}
+                  onMarkFeedbackRead={(id) => store.markFeedbackRead(id, 'admin')}
+                  onMarkAllFeedbacksRead={(ids) => store.markAllFeedbacksRead(ids, 'admin')}
+                  onReplyFeedback={(id, text) =>
+                    store.replyStudentFeedback(id, text, loggedAdmin?.nama || 'Administrator', 'admin')
+                  }
+                  onDeleteFeedback={store.deleteStudentFeedback}
                   activeTab={adminTab}
                   onActiveTabChange={setAdminTab}
                   onOpenGoogleSheets={openGoogleSheetsModal}

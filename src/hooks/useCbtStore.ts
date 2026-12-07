@@ -32,6 +32,7 @@ import type {
   ExamSchedule,
   LiveStreamSession,
   Question,
+  StudentFeedback,
   SubjectItem,
   SyncLogEntry,
   SyncLogStatus,
@@ -85,6 +86,16 @@ import {
   selectStaleSyncLogIdsForPruning,
   shouldReconcileStaleSnapshotPending,
 } from '../utils/concurrencyUtils';
+import {
+  type CreateFeedbackInput,
+  MAX_FEEDBACK_AGE_MS,
+  MAX_FEEDBACK_REPLY_LENGTH,
+  MAX_FEEDBACKS_RETAINED,
+  mergeAndSortFeedbacks,
+  normalizeFeedbackRecord,
+  prepareStudentFeedbackForSync,
+  selectStaleFeedbackIdsForPruning,
+} from '../utils/feedbackUtils';
 
 const LS_KEY = 'cbt_mts_nurul_hijrah_db_v2';
 const SEEDED_LS_KEY = 'cbt_mts_nurul_hijrah_seeded_v2';
@@ -106,6 +117,7 @@ export interface CbtDatabaseState {
   exams: ExamSchedule[];
   results: ExamResult[];
   liveStreams: LiveStreamSession[];
+  feedbacks: StudentFeedback[];
 }
 
 const DEFAULT_SUBJECT_NAMES = [
@@ -263,6 +275,7 @@ async function buildInitialState(): Promise<CbtDatabaseState> {
     exams: [seedExam],
     results: [],
     liveStreams: [],
+    feedbacks: [],
   };
 }
 
@@ -274,6 +287,7 @@ function loadLocalState(): CbtDatabaseState | null {
     return {
       ...parsed,
       liveStreams: [],
+      feedbacks: Array.isArray(parsed.feedbacks) ? parsed.feedbacks : [],
     };
   } catch {
     return null;
@@ -544,6 +558,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
       exams: [buildInitialSeedExam(seedQuestions)],
       results: [],
       liveStreams: [],
+      feedbacks: [],
     };
   });
 
@@ -605,6 +620,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
   const examsSnapSeqRef = useRef<number>(0);
   const lastLiveStreamPruneAtRef = useRef<number>(0);
   const lastSyncLogsPruneAtRef = useRef<number>(0);
+  const lastFeedbackPruneAtRef = useRef<number>(0);
 
   const hydrateExamsFromRawDocs = useCallback(
     async (rawDocs: Array<Record<string, unknown>>, fallbackList?: ExamSchedule[]): Promise<ExamSchedule[]> => {
@@ -844,6 +860,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
     state.questions,
     state.exams,
     state.results,
+    state.feedbacks,
     scheduleSaveLocalState,
   ]);
 
@@ -1142,6 +1159,13 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
                 getDocsFromServer(collection(db, 'admins')),
                 getDocsFromServer(collection(db, 'questions')),
                 getDocsFromServer(collection(db, 'results')),
+                getDocsFromServer(
+                  query(
+                    collection(db, 'feedbacks'),
+                    orderBy('createdAtMs', 'desc'),
+                    limit(MAX_FEEDBACKS_RETAINED)
+                  )
+                ).catch(() => null),
               ]),
               DEFAULT_CONNECTION_TIMEOUT_MS,
               'Sinkronisasi data guru/admin/soal melewati batas waktu.'
@@ -1195,8 +1219,9 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
       let cleanAdmins: AdminAccount[] = [];
       let nextQuestions: Question[] | null = null;
       let nextResults: ExamResult[] | null = null;
+      let nextFeedbacks: StudentFeedback[] | null = null;
       if (staffSnaps) {
-        const [teachSnap, adminSnap, qSnap, rSnap] = staffSnaps;
+        const [teachSnap, adminSnap, qSnap, rSnap, fbSnap] = staffSnaps;
         if (!teachSnap.empty) {
           nextTeachers = filterServerCol('teachers', teachSnap.docs).map((d) => {
             const primaryMapel = String(d.mataPelajaran || d.mapel || 'Matematika');
@@ -1240,6 +1265,12 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
             status: d.status === 'Pelanggaran' ? 'Pelanggaran' : 'Selesai',
           })) as unknown as ExamResult[];
         }
+        if (fbSnap && (!fbSnap.empty || hadCloudDocsRef.current.feedbacks || cloudSeededConfirmRef.current)) {
+          if (!fbSnap.empty) hadCloudDocsRef.current.feedbacks = true;
+          nextFeedbacks = filterServerCol('feedbacks', fbSnap.docs).map((d) =>
+            normalizeFeedbackRecord(d, d.id)
+          );
+        }
       }
 
       let syncedStateSnapshot: CbtDatabaseState | null = null;
@@ -1253,6 +1284,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           exams: nextExams ?? prev.exams,
           questions: nextQuestions ?? prev.questions,
           results: nextResults ?? prev.results,
+          feedbacks: nextFeedbacks ?? prev.feedbacks,
         };
         syncedStateSnapshot = next;
         return next;
@@ -1455,6 +1487,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           exams: true,
           questions: true,
           results: true,
+          feedbacks: true,
         };
 
         clearAutoRetryTimer();
@@ -1525,6 +1558,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           exams: prev.exams.length ? prev.exams : seeded.exams,
           results: prev.results,
           liveStreams: prev.liveStreams,
+          feedbacks: prev.feedbacks,
         }));
       } else {
         markDatabaseSeeded();
@@ -1553,6 +1587,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           const incoming = ev.data.payload as CbtDatabaseState;
           setState((prev) => ({
             ...incoming,
+            feedbacks: Array.isArray(incoming.feedbacks) ? incoming.feedbacks : prev.feedbacks,
             liveStreams: prev.liveStreams,
           }));
         } else if (ev.data?.type === 'SYNC_META' && ev.data?.payload) {
@@ -1576,7 +1611,11 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
       if (ev.key === LS_KEY && ev.newValue) {
         try {
           const parsed = JSON.parse(ev.newValue) as CbtDatabaseState;
-          setState((prev) => ({ ...parsed, liveStreams: prev.liveStreams }));
+          setState((prev) => ({
+            ...parsed,
+            feedbacks: Array.isArray(parsed.feedbacks) ? parsed.feedbacks : prev.feedbacks,
+            liveStreams: prev.liveStreams,
+          }));
         } catch {
           // Ignore malformed JSON
         }
@@ -2142,6 +2181,99 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
     subscribeHeavyCollection('results', 'results');
     subscribeHeavyCollection('live_streams', 'liveStreams', 'sessionId');
 
+    // Bounded real-time listener for post-exam student feedback (Guru & Admin only)
+    try {
+      const feedbackQuery = query(
+        collection(db, 'feedbacks'),
+        orderBy('createdAtMs', 'desc'),
+        limit(MAX_FEEDBACKS_RETAINED)
+      );
+      const unsubFeedbacks = onSnapshot(
+        feedbackQuery,
+        { includeMetadataChanges: true },
+        (snap) => {
+          if (!active) return;
+          pendingColWritesRef.current.feedbacks = snap.metadata.hasPendingWrites;
+          refreshPendingSnapshotFlag();
+          if (!snap.metadata.fromCache) {
+            setCloudConnected(true);
+            setSyncError(null);
+            if (!snap.metadata.hasPendingWrites) {
+              setLastSyncedAt(new Date().toISOString());
+            }
+          }
+          if (
+            snap.empty &&
+            !hadCloudDocsRef.current.feedbacks &&
+            !cloudSeededConfirmRef.current
+          ) {
+            return;
+          }
+          if (!snap.empty) {
+            hadCloudDocsRef.current.feedbacks = true;
+          }
+          const rawDocs = filterOutPendingDeletes(
+            snap.docs.map((d) => ({
+              ...(d.data() as Record<string, unknown>),
+              id: d.id,
+            })),
+            pendingDeletedIdsRef.current,
+            (d) => `feedbacks:${String(d.id)}`
+          );
+          const normalizedFeedbacks = rawDocs.map((d) => normalizeFeedbackRecord(d, String(d.id)));
+          setState((prev) => {
+            const pendingFeedbackOps = pendingQueueRef.current.filter(
+              (op) => op.colName === 'feedbacks'
+            );
+            const merged =
+              pendingFeedbackOps.length > 0
+                ? mergeAndSortFeedbacks(prev.feedbacks, normalizedFeedbacks, MAX_FEEDBACKS_RETAINED)
+                : normalizedFeedbacks;
+            return { ...prev, feedbacks: merged };
+          });
+
+          const nowMs = Date.now();
+          if (
+            activeRole === 'admin' &&
+            nowMs - lastFeedbackPruneAtRef.current >= 5 * 60_000 &&
+            (typeof navigator === 'undefined' || navigator.onLine)
+          ) {
+            lastFeedbackPruneAtRef.current = nowMs;
+            void getDocs(
+              query(
+                collection(db, 'feedbacks'),
+                orderBy('createdAtMs', 'desc'),
+                limit(MAX_FEEDBACKS_RETAINED + 50)
+              )
+            )
+              .then((fullSnap) => {
+                if (!active || fullSnap.empty) return;
+                const items = fullSnap.docs.map((d) => {
+                  const data = d.data() as { createdAtMs?: number };
+                  return { id: d.id, createdAtMs: data.createdAtMs };
+                });
+                const staleIds = selectStaleFeedbackIdsForPruning(
+                  items,
+                  MAX_FEEDBACKS_RETAINED,
+                  MAX_FEEDBACK_AGE_MS,
+                  nowMs
+                );
+                if (staleIds.length > 0) {
+                  return commitFirestoreDeleteChunks('feedbacks', staleIds, 4500);
+                }
+              })
+              .catch(() => {});
+          }
+        },
+        () => {
+          if (active && !navigator.onLine) setCloudConnected(false);
+        }
+      );
+      unsubs.push(unsubFeedbacks);
+    } catch {
+      // Ignore feedback query listener init edge cases
+    }
+
     if (activeRole === 'admin') {
       try {
         const logsQuery = query(
@@ -2201,6 +2333,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
       // Clear heavy-collection pending write flags on role change so UI never stays stuck on "Menyinkronkan..."
       pendingColWritesRef.current.questions = false;
       pendingColWritesRef.current.results = false;
+      pendingColWritesRef.current.feedbacks = false;
       refreshPendingSnapshotFlag();
     };
   }, [activeRole, refreshPendingSnapshotFlag]);
@@ -2273,6 +2406,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
             questions: stateRef.current.questions,
             exams: stateRef.current.exams,
             results: stateRef.current.results,
+            feedbacks: stateRef.current.feedbacks,
           })
         : null;
 
@@ -2285,6 +2419,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
               questions: prev.questions,
               exams: prev.exams,
               results: prev.results,
+              feedbacks: prev.feedbacks,
             })
           : null;
         return {
@@ -2294,6 +2429,7 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
           questions: nextCascade ? nextCascade.questions : prev.questions,
           exams: nextCascade ? nextCascade.exams : prev.exams,
           results: nextCascade ? nextCascade.results : prev.results,
+          feedbacks: nextCascade ? nextCascade.feedbacks : prev.feedbacks,
         };
       });
 
@@ -2359,6 +2495,19 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
               data: r as unknown as Record<string, unknown>,
             })),
             label: `Sinkron mapel hasil nilai`,
+            createdAt: Date.now(),
+          });
+        }
+        if (cascaded.affectedFeedbacks.length > 0) {
+          ops.push({
+            opId: `op_${Date.now()}_subj_c_fb`,
+            type: 'set_batch',
+            colName: 'feedbacks',
+            entries: cascaded.affectedFeedbacks.map((f) => ({
+              id: f.id,
+              data: f as unknown as Record<string, unknown>,
+            })),
+            label: `Sinkron mapel umpan balik`,
             createdAt: Date.now(),
           });
         }
@@ -3080,6 +3229,192 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
     [markPendingDeletes, runSyncedMutations, updateAndBroadcast]
   );
 
+  // --- POST-EXAM STUDENT FEEDBACK (Auto-Synced Real-Time to Guru & Admin) ---
+  const submitStudentFeedback = useCallback(
+    async (
+      input: CreateFeedbackInput
+    ): Promise<{ feedback: StudentFeedback; outcome: SyncMutationOutcome }> => {
+      const clean = prepareStudentFeedbackForSync(input);
+      if (!clean.pesan) {
+        throw new Error('Tuliskan pendapat atau masukan Anda sebelum mengirim.');
+      }
+      updateAndBroadcast((prev) => ({
+        ...prev,
+        feedbacks: mergeAndSortFeedbacks(prev.feedbacks, [clean], MAX_FEEDBACKS_RETAINED),
+      }));
+      const outcome = await runSyncedMutations(
+        `Umpan balik ujian dari ${clean.namaSiswa} terkirim`,
+        [
+          {
+            opId: `op_${Date.now()}_fb_submit_${clean.id}`,
+            type: 'set',
+            colName: 'feedbacks',
+            docId: clean.id,
+            data: clean as unknown as Record<string, unknown>,
+            label: `Kirim umpan balik ${clean.namaSiswa}`,
+            createdAt: Date.now(),
+          },
+        ],
+        3000
+      );
+      if (!outcome.syncedToCloud && !outcome.queued && outcome.errorMessage) {
+        throw new Error(outcome.errorMessage);
+      }
+      return { feedback: clean, outcome };
+    },
+    [runSyncedMutations, updateAndBroadcast]
+  );
+
+  const markFeedbackRead = useCallback(
+    async (feedbackId: string, readerRole: 'guru' | 'admin') => {
+      const target = stateRef.current.feedbacks.find((f) => f.id === feedbackId);
+      if (!target) return;
+      const alreadyRead =
+        readerRole === 'admin' ? Boolean(target.dibacaOlehAdmin) : Boolean(target.dibacaOlehGuru);
+      if (alreadyRead) return;
+
+      const updated: StudentFeedback = {
+        ...target,
+        ...(readerRole === 'admin' ? { dibacaOlehAdmin: true } : { dibacaOlehGuru: true }),
+        updatedAtMs: Date.now(),
+      };
+      updateAndBroadcast((prev) => ({
+        ...prev,
+        feedbacks: prev.feedbacks.map((f) => (f.id === feedbackId ? updated : f)),
+      }));
+      await runSyncedMutations(`Umpan balik ${target.namaSiswa} ditandai dibaca`, [
+        {
+          opId: `op_${Date.now()}_fb_read_${feedbackId}`,
+          type: 'set',
+          colName: 'feedbacks',
+          docId: feedbackId,
+          data: removeUndefinedFields(updated) as unknown as Record<string, unknown>,
+          label: `Tandai dibaca umpan balik ${target.namaSiswa}`,
+          createdAt: Date.now(),
+        },
+      ]);
+    },
+    [runSyncedMutations, updateAndBroadcast]
+  );
+
+  const markAllFeedbacksRead = useCallback(
+    async (feedbackIds: string[], readerRole: 'guru' | 'admin') => {
+      const idSet = new Set(feedbackIds);
+      const nowMs = Date.now();
+      const targets = stateRef.current.feedbacks.filter((f) => {
+        if (!idSet.has(f.id)) return false;
+        return readerRole === 'admin' ? !f.dibacaOlehAdmin : !f.dibacaOlehGuru;
+      });
+      if (targets.length === 0) return;
+
+      const updatedById = new Map<string, StudentFeedback>();
+      for (const item of targets) {
+        updatedById.set(item.id, {
+          ...item,
+          ...(readerRole === 'admin' ? { dibacaOlehAdmin: true } : { dibacaOlehGuru: true }),
+          updatedAtMs: nowMs,
+        });
+      }
+
+      updateAndBroadcast((prev) => ({
+        ...prev,
+        feedbacks: prev.feedbacks.map((f) => updatedById.get(f.id) ?? f),
+      }));
+
+      await runSyncedMutations(
+        `${targets.length} umpan balik ditandai sudah dibaca`,
+        [
+          {
+            opId: `op_${nowMs}_fb_read_all`,
+            type: 'set_batch',
+            colName: 'feedbacks',
+            entries: Array.from(updatedById.values()).map((item) => ({
+              id: item.id,
+              data: removeUndefinedFields(item) as unknown as Record<string, unknown>,
+            })),
+            label: `Tandai dibaca ${targets.length} umpan balik`,
+            createdAt: nowMs,
+          },
+        ]
+      );
+    },
+    [runSyncedMutations, updateAndBroadcast]
+  );
+
+  const replyStudentFeedback = useCallback(
+    async (
+      feedbackId: string,
+      replyText: string,
+      responderName: string,
+      responderRole: 'guru' | 'admin'
+    ) => {
+      const cleanReply = String(replyText || '').trim().slice(0, MAX_FEEDBACK_REPLY_LENGTH);
+      if (!cleanReply) {
+        throw new Error('Isi tanggapan tidak boleh kosong.');
+      }
+      const target = stateRef.current.feedbacks.find((f) => f.id === feedbackId);
+      if (!target) return;
+
+      const nowMs = Date.now();
+      const updated: StudentFeedback = {
+        ...target,
+        tanggapan: cleanReply,
+        ditanggapiOleh: String(responderName || (responderRole === 'admin' ? 'Admin' : 'Guru')).slice(0, 80),
+        ditanggapiPada: new Date(nowMs).toISOString(),
+        ...(responderRole === 'admin' ? { dibacaOlehAdmin: true } : { dibacaOlehGuru: true }),
+        updatedAtMs: nowMs,
+      };
+      updateAndBroadcast((prev) => ({
+        ...prev,
+        feedbacks: prev.feedbacks.map((f) => (f.id === feedbackId ? updated : f)),
+      }));
+      const outcome = await runSyncedMutations(
+        `Tanggapan umpan balik ${target.namaSiswa} tersimpan`,
+        [
+          {
+            opId: `op_${nowMs}_fb_reply_${feedbackId}`,
+            type: 'set',
+            colName: 'feedbacks',
+            docId: feedbackId,
+            data: removeUndefinedFields(updated) as unknown as Record<string, unknown>,
+            label: `Tanggapi umpan balik ${target.namaSiswa}`,
+            createdAt: nowMs,
+          },
+        ]
+      );
+      if (!outcome.syncedToCloud && !outcome.queued && outcome.errorMessage) {
+        updateAndBroadcast((prev) => ({
+          ...prev,
+          feedbacks: prev.feedbacks.map((f) => (f.id === feedbackId ? target : f)),
+        }));
+        throw new Error(outcome.errorMessage);
+      }
+    },
+    [runSyncedMutations, updateAndBroadcast]
+  );
+
+  const deleteStudentFeedback = useCallback(
+    async (feedbackId: string) => {
+      const target = stateRef.current.feedbacks.find((f) => f.id === feedbackId);
+      markPendingDeletes('feedbacks', [feedbackId]);
+      updateAndBroadcast((prev) => ({
+        ...prev,
+        feedbacks: prev.feedbacks.filter((f) => f.id !== feedbackId),
+      }));
+      await runSyncedMutations(`Umpan balik ${target?.namaSiswa || ''} dihapus`, [
+        {
+          opId: `op_${Date.now()}_fb_del_${feedbackId}`,
+          type: 'delete',
+          colName: 'feedbacks',
+          docId: feedbackId,
+          label: `Hapus umpan balik ${target?.namaSiswa || feedbackId}`,
+          createdAt: Date.now(),
+        },
+      ]);
+    },
+    [markPendingDeletes, runSyncedMutations, updateAndBroadcast]
+  );
+
   // --- LIVE PROCTORING STREAMS (Ephemeral: strictly timeout-bounded, never blocks exam start/submit) ---
   const upsertLiveStream = useCallback(async (session: LiveStreamSession) => {
     const clean = removeUndefinedFields(session);
@@ -3294,6 +3629,11 @@ export function useCbtStore(activeRole: UserRole = 'siswa', actorName?: string) 
     submitExamResult,
     updateResultEssayScore,
     deleteExamResult,
+    submitStudentFeedback,
+    markFeedbackRead,
+    markAllFeedbacksRead,
+    replyStudentFeedback,
+    deleteStudentFeedback,
     upsertLiveStream,
     sendProctorWarning,
     deleteLiveStream,

@@ -1,3 +1,10 @@
+import type { ParsedQuestionDraft } from './questionParser';
+import {
+  clampVisionCropPixelRect,
+  cleanVisionPlaceholdersFromDrafts,
+  stripUnresolvedVisionPlaceholders,
+} from './aiQuestionUtils';
+
 export interface TableSnippetOptions {
   rows: number;
   cols: number;
@@ -255,5 +262,133 @@ export function readAndCompressImageFile(
     };
     reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
     reader.readAsDataURL(file);
+  });
+}
+
+async function cropSingleBoxToCompressedDataUrl(
+  img: HTMLImageElement,
+  natW: number,
+  natH: number,
+  box: [number, number, number, number]
+): Promise<string | null> {
+  const { sx, sy, sw, sh } = clampVisionCropPixelRect(box, natW, natH, 0.015);
+  if (sw < 4 || sh < 4) return null;
+
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const maxCropDim = 720;
+  const scale = Math.min(1, maxCropDim / Math.max(sw, sh));
+  const dw = Math.max(1, Math.round(sw * scale));
+  const dh = Math.max(1, Math.round(sh * scale));
+
+  canvas.width = dw;
+  canvas.height = dh;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, dw, dh);
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, dw, dh);
+
+  let dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+  if (dataUrl.length > 115_000) {
+    const compressed = await compressImageDataUrlBrowser(dataUrl, 'image/jpeg', {
+      maxDim: 560,
+      maxDataUrlLength: 110_000,
+      quality: 0.68,
+    });
+    dataUrl = compressed.previewUrl || dataUrl;
+  }
+  return dataUrl.startsWith('data:image/') ? dataUrl : null;
+}
+
+/**
+ * Crops Gemini Vision bounding-box regions (`stemImageBoxes` & `optionImageBoxes`) directly from
+ * the uploaded image/scan data URL inside the browser canvas and embeds compressed `data:image/jpeg`
+ * URIs into both `pertanyaanHtml` and `opsi[]`, stripping transient `visionImageCrops` metadata.
+ */
+export async function cropVisionCropsInDraftsBrowser(
+  drafts: ParsedQuestionDraft[],
+  sourceImageDataUrl: string
+): Promise<ParsedQuestionDraft[]> {
+  if (!Array.isArray(drafts) || drafts.length === 0) return [];
+  const hasAnyCrops = drafts.some(
+    (d) =>
+      (d.visionImageCrops?.stem && d.visionImageCrops.stem.length > 0) ||
+      (d.visionImageCrops?.options && d.visionImageCrops.options.length > 0)
+  );
+  if (!hasAnyCrops || !sourceImageDataUrl || typeof document === 'undefined') {
+    return cleanVisionPlaceholdersFromDrafts(drafts);
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = async () => {
+      const natW = img.naturalWidth || img.width;
+      const natH = img.naturalHeight || img.height;
+      if (!natW || !natH) {
+        resolve(cleanVisionPlaceholdersFromDrafts(drafts));
+        return;
+      }
+
+      const processed: ParsedQuestionDraft[] = [];
+      for (const d of drafts) {
+        let nextStemHtml = d.pertanyaanHtml;
+        const nextOpsi = Array.isArray(d.opsi) ? [...d.opsi] : [];
+
+        const stemBoxes = d.visionImageCrops?.stem || [];
+        for (let k = 0; k < stemBoxes.length; k++) {
+          const token = `__CBT_VIS_STEM_${k}__`;
+          try {
+            const croppedUri = await cropSingleBoxToCompressedDataUrl(img, natW, natH, stemBoxes[k]);
+            if (croppedUri) {
+              if (nextStemHtml.includes(token)) {
+                nextStemHtml = nextStemHtml.split(token).join(croppedUri);
+              } else {
+                nextStemHtml = `${nextStemHtml}\n<p><img src="${croppedUri}" alt="Gambar Soal ${k + 1}" /></p>`;
+              }
+            }
+          } catch {
+            // Skip failed crop gracefully; placeholder cleanup runs below
+          }
+        }
+
+        const optBoxes = d.visionImageCrops?.options || [];
+        for (const optBox of optBoxes) {
+          const oi = optBox.optionIndex;
+          if (oi < 0 || oi >= nextOpsi.length) continue;
+          const token = `__CBT_VIS_OPT_${oi}__`;
+          try {
+            const croppedUri = await cropSingleBoxToCompressedDataUrl(img, natW, natH, optBox.box);
+            if (croppedUri) {
+              if (nextOpsi[oi].includes(token)) {
+                nextOpsi[oi] = nextOpsi[oi].split(token).join(croppedUri);
+              } else {
+                nextOpsi[oi] = nextOpsi[oi]
+                  ? `${nextOpsi[oi]} <img src="${croppedUri}" alt="Gambar Pilihan" />`
+                  : `<img src="${croppedUri}" alt="Gambar Pilihan" />`;
+              }
+            }
+          } catch {
+            // Skip failed crop gracefully
+          }
+        }
+
+        const cleanStem = stripUnresolvedVisionPlaceholders(nextStemHtml);
+        const cleanOpsi = nextOpsi.map((o) => stripUnresolvedVisionPlaceholders(o));
+        processed.push({
+          tipe: d.tipe,
+          pertanyaanHtml: cleanStem || '<p>(Soal bergambar)</p>',
+          opsi: cleanOpsi,
+          kunciJawaban: d.kunciJawaban,
+          bobot: d.bobot,
+          ...(d.pembahasan ? { pembahasan: d.pembahasan } : {}),
+          ...(d.kesulitan ? { kesulitan: d.kesulitan } : {}),
+        });
+      }
+
+      resolve(processed);
+    };
+    img.onerror = () => resolve(cleanVisionPlaceholdersFromDrafts(drafts));
+    img.src = sourceImageDataUrl;
   });
 }

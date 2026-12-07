@@ -194,3 +194,24 @@ test('multilingual CSV and Arabic/English document templates validate cleanly wi
   assert.equal(editableReport.warningCount, 0);
 });
 
+test('validation recognizes embedded <img> tags in both question stems and options A-D without false empty errors', () => {
+  const imageOptionsHtml = [
+    '<p>1. <img src="data:image/png;base64,STEM_ONLY"></p>',
+    '<p>A. <img src="data:image/png;base64,OPT_A"></p>',
+    '<p>B.</p><p><img src="data:image/png;base64,OPT_B"></p>',
+    '<p>C. <img src="data:image/png;base64,OPT_C"></p>',
+    '<p>D. <img src="data:image/png;base64,OPT_D"></p>',
+    '<p>Kunci Jawaban: B</p>',
+  ].join('\n');
+
+  const report = validateImportedContent({
+    htmlOrText: imageOptionsHtml,
+    fileName: 'soal_opsi_gambar.docx',
+  });
+
+  assert.equal(report.isValid, true);
+  assert.equal(report.totalDetectedQuestions, 1);
+  assert.equal(report.errorCount, 0);
+  assert.equal(report.warningCount, 0);
+});
+

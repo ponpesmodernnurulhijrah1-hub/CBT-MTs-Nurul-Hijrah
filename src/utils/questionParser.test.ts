@@ -279,3 +279,68 @@ test('parseRichHtmlQuestions handles European, Japanese/Mandarin CJK, and multil
   assert.deepEqual(parsedCsv[1].kunciJawaban, ['Salah']);
 });
 
+test('parseRichHtmlQuestions preserves embedded <img> inside both question stems and options A-D across paragraph, separated-label, layout-table, and bank-table formats', () => {
+  const stemImg = 'data:image/png;base64,STEM_IMG_DATA';
+  const optImgs = ['A_IMG', 'B_IMG', 'C_IMG', 'D_IMG'].map(
+    (id) => `data:image/png;base64,${id}`
+  );
+
+  // 1. Word paragraph options & separated label+image options
+  const blockOptionsHtml = `
+    <p>1. Perhatikan rangkaian listrik berikut <img src="${stemImg}" alt="rangkaian"></p>
+    <p>A. <img src="${optImgs[0]}"></p>
+    <p>B.</p><p><img src="${optImgs[1]}"></p>
+    <p>C. Paralel <img src="${optImgs[2]}"></p>
+    <p>D. <img src="${optImgs[3]}"></p>
+    <p>Kunci: C</p>
+  `;
+  const parsedBlock = parseRichHtmlQuestions(blockOptionsHtml);
+  assert.equal(parsedBlock.length, 1);
+  assert.ok(parsedBlock[0].pertanyaanHtml.includes(stemImg));
+  assert.equal(parsedBlock[0].opsi.length, 4);
+  assert.ok(parsedBlock[0].opsi[0].includes(optImgs[0]));
+  assert.ok(parsedBlock[0].opsi[1].includes(optImgs[1]));
+  assert.ok(parsedBlock[0].opsi[2].includes('Paralel') && parsedBlock[0].opsi[2].includes(optImgs[2]));
+  assert.ok(parsedBlock[0].opsi[3].includes(optImgs[3]));
+  assert.deepEqual(parsedBlock[0].kunciJawaban, ['C']);
+
+  // 2. Layout-table grid options & key-value row options with images
+  const tableLayoutHtml = `
+    <p>2. Pilih grafik fungsi kuadrat berikut:</p>
+    <table>
+      <tr><td>A. <img src="${optImgs[0]}"></td><td>B. <img src="${optImgs[1]}"></td></tr>
+      <tr><td>C. <img src="${optImgs[2]}"></td><td>D. <img src="${optImgs[3]}"></td></tr>
+    </table>
+    <p>Kunci: B</p>
+  `;
+  const parsedTableLayout = parseRichHtmlQuestions(tableLayoutHtml);
+  assert.equal(parsedTableLayout.length, 1);
+  assert.ok(!parsedTableLayout[0].pertanyaanHtml.includes('<table'));
+  assert.equal(parsedTableLayout[0].opsi.length, 4);
+  assert.ok(parsedTableLayout[0].opsi[0].includes(optImgs[0]));
+  assert.ok(parsedTableLayout[0].opsi[3].includes(optImgs[3]));
+
+  // 3. Structured Word question bank table with images in Pertanyaan & Opsi cells
+  const bankTableHtml = `
+    <table>
+      <tr><th>No</th><th>Pertanyaan</th><th>Opsi A</th><th>Opsi B</th><th>Opsi C</th><th>Opsi D</th><th>Kunci</th></tr>
+      <tr>
+        <td>1</td>
+        <td>Amati bangun <img src="${stemImg}"></td>
+        <td><img src="${optImgs[0]}"></td>
+        <td><img src="${optImgs[1]}"></td>
+        <td><img src="${optImgs[2]}"></td>
+        <td><img src="${optImgs[3]}"></td>
+        <td>A</td>
+      </tr>
+    </table>
+  `;
+  const parsedBankTable = parseRichHtmlQuestions(bankTableHtml);
+  assert.equal(parsedBankTable.length, 1);
+  assert.ok(parsedBankTable[0].pertanyaanHtml.includes(stemImg));
+  assert.equal(parsedBankTable[0].opsi.length, 4);
+  assert.ok(parsedBankTable[0].opsi[0].includes(optImgs[0]));
+  assert.ok(parsedBankTable[0].opsi[3].includes(optImgs[3]));
+  assert.deepEqual(parsedBankTable[0].kunciJawaban, ['A']);
+});
+

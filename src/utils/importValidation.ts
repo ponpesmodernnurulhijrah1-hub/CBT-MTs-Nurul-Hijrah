@@ -578,8 +578,19 @@ function normalizeHtmlWithOrderedListsToLines(html: string): IndexedTextLine[] {
     });
   });
 
-  // Replace block boundaries and <br> with newlines while keeping <table> readable
+  // Merge separated Word label+image paragraphs e.g. "<p>A.</p><p><img ...></p>" before converting to lines
+  prepared = prepared.replace(
+    new RegExp(
+      `<(p|div|li)\\b[^>]*>\\s*(?:<(?:strong|b|em|i|u|span)\\b[^>]*>\\s*)*\\(?(${MULTILINGUAL_OPTION_LETTER_CLASS})\\s*[.):\\u3001\\uFF0E-]?\\s*(?:<\\/(?:strong|b|em|i|u|span)>\\s*)*<\\/\\1>\\s*<(p|div)\\b[^>]*>([\\s\\S]*?<img\\b[^>]*>[\\s\\S]*?)<\\/\\3>`,
+      'giu'
+    ),
+    (_m, openTag: string, letter: string, _nextTag: string, innerImgHtml: string) =>
+      `<${openTag}>${letter}. ${innerImgHtml}</${openTag}>`
+  );
+
+  // Replace block boundaries, <img ...>, and <br> while keeping <table> readable and counting images as visible content
   const withBreaks = prepared
+    .replace(/<img\b[^>]*>/gi, ' [Gambar] ')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<(?:p|div|li|tr|h[1-6]|blockquote)\b[^>]*>/gi, '\n')
     .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote)>/gi, '\n')
@@ -616,7 +627,12 @@ function extractBankTablesFromHtml(html: string): IndexedTableRow[][] {
 
     const rows: IndexedTableRow[] = trMatches.map((tr, rIdx) => {
       const cells = Array.from(tr[1].matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)).map((cell) =>
-        decodeHtmlEntities(cell[1].replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '')).trim()
+        decodeHtmlEntities(
+          cell[1]
+            .replace(/<img\b[^>]*>/gi, ' [Gambar] ')
+            .replace(/<br\s*\/?>/gi, '\n')
+            .replace(/<[^>]+>/g, '')
+        ).trim()
       );
       return { lineNumber: rIdx + 1, cells };
     });
