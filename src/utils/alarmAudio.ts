@@ -3,6 +3,8 @@
 // Web Audio DynamicsCompressor siren so the alarm stays loud, piercing, and persistent across
 // background app switches and low device volumes.
 
+import { forceMediaElementMaxVolume } from './volumeGuard';
+
 interface ActiveSirenBundle {
   oscs: OscillatorNode[];
   masterGain: GainNode;
@@ -17,6 +19,8 @@ let registeredAudioEl: HTMLAudioElement | null = null;
 let cachedAlarmWavUrl: string | null = null;
 let alarmEnforceIntervalId: number | null = null;
 let alarmActiveFlag = false;
+let audioSystemTakenOver = false;
+let audioSessionKeepaliveNodes: { osc: OscillatorNode; gain: GainNode } | null = null;
 
 /**
  * Generate a full-scale (0 dBFS) 16-bit mono PCM WAV buffer targeting 1.2kHz–3.4kHz
@@ -108,9 +112,284 @@ function getAudioContext(): AudioContext | null {
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!Ctx) return null;
   if (!sharedAudioCtx) {
-    sharedAudioCtx = new Ctx();
+    try {
+      sharedAudioCtx = new Ctx({ latencyHint: 'interactive' });
+    } catch {
+      sharedAudioCtx = new Ctx();
+    }
   }
   return sharedAudioCtx;
+}
+
+/**
+ * Immediately enforces volume = 1.0 (100%) and muted = false on all active audio/video
+ * output elements in the page (skipping local camera preview monitors).
+ */
+export function forceAllDocumentMediaMaxVolume(): number {
+  let adjustedCount = 0;
+  if (registeredAudioEl) {
+    try {
+      if (forceMediaElementMaxVolume(registeredAudioEl).adjusted) {
+        adjustedCount += 1;
+      }
+    } catch {
+      // Ignore browser restriction
+    }
+  }
+  if (typeof document !== 'undefined') {
+    const mediaEls = document.querySelectorAll<HTMLMediaElement>('audio, video');
+    mediaEls.forEach((el) => {
+      try {
+        if (forceMediaElementMaxVolume(el).adjusted) {
+          adjustedCount += 1;
+        }
+      } catch {
+        // Ignore browser restriction
+      }
+    });
+  }
+  return adjustedCount;
+}
+
+/**
+ * Claims iOS/WebKit AudioSession playback priority (bypassing hardware silent switch for alarms),
+ * acquires Android/Desktop Audio Focus via an inaudible AudioContext keepalive carrier, and
+ * registers MediaSession controls so media pause keys cannot silence exam alerts.
+ */
+export async function claimAudioSessionAndFocus(): Promise<{
+  audioSessionMode: string;
+  contextState: string;
+}> {
+  let audioSessionMode = 'standard';
+  if (typeof navigator !== 'undefined') {
+    const navWithAudioSession = navigator as Navigator & {
+      audioSession?: { type?: string };
+    };
+    if (navWithAudioSession.audioSession) {
+      try {
+        navWithAudioSession.audioSession.type = 'playback';
+        audioSessionMode = navWithAudioSession.audioSession.type || 'playback';
+      } catch {
+        // Ignore unsupported runtime mutation
+      }
+    }
+
+    if ('mediaSession' in navigator && navigator.mediaSession) {
+      try {
+        if (typeof MediaMetadata !== 'undefined') {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: 'Sistem Pengawas Audio Ujian CBT',
+            artist: 'MTs Nurul Hijrah',
+            album: 'Mode Audio Penuh 100%',
+          });
+        }
+        navigator.mediaSession.playbackState = 'playing';
+        const refuseMediaPause = () => {
+          forceAllDocumentMediaMaxVolume();
+          if (sharedAudioCtx?.state === 'suspended') {
+            sharedAudioCtx.resume().catch(() => {});
+          }
+        };
+        navigator.mediaSession.setActionHandler('pause', refuseMediaPause);
+        navigator.mediaSession.setActionHandler('stop', refuseMediaPause);
+      } catch {
+        // Ignore browser mediaSession limits
+      }
+    }
+  }
+
+  const ctx = getAudioContext();
+  if (ctx) {
+    try {
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      if (!audioSessionKeepaliveNodes) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        // Sub-audible 20Hz carrier at -100 dBFS holds hardware audio focus without any audible hum
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(20, ctx.currentTime);
+        gain.gain.setValueAtTime(0.00001, ctx.currentTime);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        audioSessionKeepaliveNodes = { osc, gain };
+      }
+    } catch {
+      // Ignore autoplay block before user gesture
+    }
+  }
+
+  return {
+    audioSessionMode,
+    contextState: ctx ? ctx.state : 'uninitialized',
+  };
+}
+
+export function releaseAudioSessionKeepalive(): void {
+  if (audioSessionKeepaliveNodes) {
+    try {
+      audioSessionKeepaliveNodes.osc.stop();
+      audioSessionKeepaliveNodes.osc.disconnect();
+      audioSessionKeepaliveNodes.gain.disconnect();
+    } catch {
+      // Ignore already stopped nodes
+    }
+    audioSessionKeepaliveNodes = null;
+  }
+  if (typeof navigator !== 'undefined' && 'mediaSession' in navigator && navigator.mediaSession) {
+    try {
+      navigator.mediaSession.playbackState = 'none';
+    } catch {
+      // Ignore
+    }
+  }
+}
+
+export function getAlarmAudioOutputStatus(): {
+  volume: number;
+  muted: boolean;
+  contextState: string;
+  takenOver: boolean;
+  audioSessionMode: string;
+} {
+  let audioSessionMode = 'standard';
+  if (typeof navigator !== 'undefined') {
+    const navWithAudioSession = navigator as Navigator & {
+      audioSession?: { type?: string };
+    };
+    if (navWithAudioSession.audioSession?.type) {
+      audioSessionMode = navWithAudioSession.audioSession.type;
+    }
+  }
+  return {
+    volume: registeredAudioEl ? registeredAudioEl.volume : 1.0,
+    muted: registeredAudioEl ? registeredAudioEl.muted : false,
+    contextState: sharedAudioCtx ? sharedAudioCtx.state : 'uninitialized',
+    takenOver: audioSystemTakenOver,
+    audioSessionMode,
+  };
+}
+
+export async function restoreMaxAlarmAudioOutput(): Promise<boolean> {
+  forceAllDocumentMediaMaxVolume();
+  await claimAudioSessionAndFocus().catch(() => null);
+  return unlockAlarmAudio();
+}
+
+export async function playVolumeCalibrationTone(): Promise<{
+  played: boolean;
+  volume: number;
+  muted: boolean;
+  contextState: string;
+  takenOver: boolean;
+  audioSessionMode: string;
+}> {
+  forceAllDocumentMediaMaxVolume();
+  await claimAudioSessionAndFocus().catch(() => null);
+
+  let played = false;
+  const ctx = getAudioContext();
+  if (ctx) {
+    try {
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      const compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.setValueAtTime(-14, ctx.currentTime);
+      compressor.ratio.setValueAtTime(12, ctx.currentTime);
+      compressor.connect(ctx.destination);
+
+      const baseTime = ctx.currentTime;
+      const steps = [
+        { freq: 1046, delay: 0, duration: 0.16, gain: 0.82 },
+        { freq: 1397, delay: 0.17, duration: 0.22, gain: 0.92 },
+        { freq: 1760, delay: 0.4, duration: 0.28, gain: 1.0 },
+      ];
+      for (const s of steps) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        const startAt = baseTime + s.delay;
+        const stopAt = startAt + s.duration;
+        osc.frequency.setValueAtTime(s.freq, startAt);
+        gain.gain.setValueAtTime(0.001, startAt);
+        gain.gain.linearRampToValueAtTime(s.gain, startAt + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.008, stopAt);
+        osc.connect(gain);
+        gain.connect(compressor);
+        osc.onended = () => {
+          try {
+            osc.disconnect();
+            gain.disconnect();
+          } catch {
+            // Ignore
+          }
+        };
+        osc.start(startAt);
+        osc.stop(stopAt + 0.01);
+      }
+      played = true;
+    } catch {
+      played = false;
+    }
+  }
+
+  await unlockAlarmAudio().catch(() => false);
+  forceAllDocumentMediaMaxVolume();
+  audioSystemTakenOver = true;
+  const status = getAlarmAudioOutputStatus();
+  return {
+    played: played || status.contextState === 'running',
+    volume: status.volume,
+    muted: status.muted,
+    contextState: status.contextState,
+    takenOver: status.takenOver,
+    audioSessionMode: status.audioSessionMode,
+  };
+}
+
+/**
+ * Full browser sound-system takeover: claims audio focus/session, unlocks Web Audio & HTML5
+ * audio, and forces every eligible audio/video element in the app to 100% unmuted output.
+ */
+export async function forceTakeOverStudentAudioSystem(options?: {
+  playChime?: boolean;
+}): Promise<{
+  takenOver: boolean;
+  played: boolean;
+  volume: number;
+  muted: boolean;
+  contextState: string;
+  audioSessionMode: string;
+}> {
+  if (options?.playChime) {
+    const res = await playVolumeCalibrationTone();
+    return {
+      takenOver: !res.muted && res.volume >= 0.99,
+      played: res.played,
+      volume: res.volume,
+      muted: res.muted,
+      contextState: res.contextState,
+      audioSessionMode: res.audioSessionMode,
+    };
+  }
+
+  forceAllDocumentMediaMaxVolume();
+  await claimAudioSessionAndFocus().catch(() => null);
+  const unlocked = await unlockAlarmAudio().catch(() => false);
+  forceAllDocumentMediaMaxVolume();
+  audioSystemTakenOver = true;
+  const status = getAlarmAudioOutputStatus();
+  return {
+    takenOver: !status.muted && status.volume >= 0.99,
+    played: unlocked || status.contextState === 'running',
+    volume: status.volume,
+    muted: status.muted,
+    contextState: status.contextState,
+    audioSessionMode: status.audioSessionMode,
+  };
 }
 
 export async function unlockAlarmAudio(): Promise<boolean> {
@@ -204,6 +483,8 @@ export function stopLoudSiren(): void {
 export function playLoudSiren(durationMs = 0): void {
   stopLoudSiren();
   alarmActiveFlag = true;
+  forceAllDocumentMediaMaxVolume();
+  void claimAudioSessionAndFocus().catch(() => null);
 
   // Channel 1: HTML5 <audio loop> at max volume (survives background throttling & low system volume)
   if (registeredAudioEl) {
@@ -223,6 +504,7 @@ export function playLoudSiren(durationMs = 0): void {
     alarmEnforceIntervalId = window.setInterval(() => {
       if (!alarmActiveFlag || !registeredAudioEl) return;
       try {
+        forceAllDocumentMediaMaxVolume();
         registeredAudioEl.muted = false;
         registeredAudioEl.volume = 1.0;
         if (registeredAudioEl.paused) {
@@ -231,7 +513,7 @@ export function playLoudSiren(durationMs = 0): void {
       } catch {
         // Ignore
       }
-    }, 500);
+    }, 250);
   }
 
   // Channel 2: Web Audio API 3-oscillator dissonant siren + DynamicsCompressor boost

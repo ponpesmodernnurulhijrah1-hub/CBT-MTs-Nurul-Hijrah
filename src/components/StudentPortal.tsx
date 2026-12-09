@@ -12,6 +12,7 @@ import {
   LogOut,
   QrCode,
   Volume2,
+  VolumeX,
   AlertTriangle,
   Lock,
   BookOpen,
@@ -63,13 +64,28 @@ import {
   shouldDebounceAppExit,
 } from '../utils/examLogic';
 import {
+  forceAllDocumentMediaMaxVolume,
+  forceTakeOverStudentAudioSystem,
+  getAlarmAudioOutputStatus,
   getLoudAlarmAudioSrc,
   playLoudSiren,
+  playVolumeCalibrationTone,
   playWarningBeep,
   registerAlarmAudioElement,
+  releaseAudioSessionKeepalive,
+  restoreMaxAlarmAudioOutput,
   stopLoudSiren,
   unlockAlarmAudio,
 } from '../utils/alarmAudio';
+import {
+  classifyVolumeKeyboardEvent,
+  detectMediaVolumeTamper,
+  evaluatePreExamVolumeReadiness,
+  formatVolumeTamperReasonLabel,
+  getAudioTakeoverStatusSummary,
+  shouldTriggerVolumeTamper,
+  type VolumeTamperReason,
+} from '../utils/volumeGuard';
 import {
   archiveStudentViolationsForResult,
   clearStudentSessionViolations,
@@ -177,6 +193,17 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   const [backupSavedFile, setBackupSavedFile] = useState<string | null>(null);
   const [persistentAlarmOnSummary, setPersistentAlarmOnSummary] = useState(false);
 
+  // Mandatory Pre-Exam Max-Volume Gate & In-Exam Volume Tamper Alarm State
+  const [volumeTestPlayed, setVolumeTestPlayed] = useState(false);
+  const [volumeTesting, setVolumeTesting] = useState(false);
+  const [volumeAudioReady, setVolumeAudioReady] = useState(true);
+  const [volumeMaxConfirmed, setVolumeMaxConfirmed] = useState(false);
+  const [volumeTestNotice, setVolumeTestNotice] = useState<string | null>(null);
+  const [volumeAlertReason, setVolumeAlertReason] = useState<string | null>(null);
+  const [volumeTamperCount, setVolumeTamperCount] = useState(0);
+  const [audioSystemTakenOver, setAudioSystemTakenOver] = useState(false);
+  const [audioSessionMode, setAudioSessionMode] = useState('standard');
+
   // Post-exam student feedback state
   const [feedbackRating, setFeedbackRating] = useState<number>(5);
   const [feedbackCategory, setFeedbackCategory] = useState<string>(FEEDBACK_CATEGORIES[0]);
@@ -211,6 +238,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   const wasFullscreenRef = useRef(false);
   const violationHistoryRef = useRef<ViolationLogEntry[]>([]);
   const timerToastTimerRef = useRef<number | null>(null);
+  const lastVolumeTamperTsRef = useRef(0);
+  const suppressVolumeChecksUntilRef = useRef(0);
   const filterNavRef = useRef<HTMLDivElement | null>(null);
   const questionGridRef = useRef<HTMLDivElement | null>(null);
   const questionSlideDirection = useQuestionSlideDirection(currentIdx);
@@ -249,6 +278,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
     registerAlarmAudioElement(alarmAudioRef.current);
     return () => {
       stopLoudSiren();
+      releaseAudioSessionKeepalive();
       registerAlarmAudioElement(null);
     };
   }, []);
@@ -403,6 +433,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
     async (sid: string, keepAlarmActive = false) => {
       if (!keepAlarmActive) {
         stopLoudSiren();
+        releaseAudioSessionKeepalive();
       }
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -431,6 +462,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       exitStartedAtRef.current = null;
       setExitGraceSecondsLeft(null);
       setExitGraceReturned(false);
+      setVolumeAlertReason(null);
 
       const isViolation = status === 'Pelanggaran';
       if (isViolation) {
@@ -809,6 +841,177 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
     };
   }, [stage, activeExam, namaSiswa, kelas]);
 
+  // Mandatory Pre-Exam Volume Calibration, Auto-Takeover & Tamper Monitor in Lobby
+  useEffect(() => {
+    if (stage !== 'lobby') return;
+
+    let lobbyTakeoverClaimed = false;
+    const handleFirstLobbyGesture = () => {
+      if (lobbyTakeoverClaimed) return;
+      lobbyTakeoverClaimed = true;
+      suppressVolumeChecksUntilRef.current = Math.max(
+        suppressVolumeChecksUntilRef.current,
+        Date.now() + 900
+      );
+      void forceTakeOverStudentAudioSystem({ playChime: false })
+        .then((res) => {
+          setAudioSystemTakenOver(res.takenOver);
+          setAudioSessionMode(res.audioSessionMode);
+          setVolumeAudioReady(!res.muted && res.volume >= 0.99);
+        })
+        .catch(() => {});
+    };
+
+    const handleLobbyVolumeKey = (e: KeyboardEvent) => {
+      const kind = classifyVolumeKeyboardEvent(e);
+      if (kind === 'volume_down' || kind === 'volume_mute') {
+        setVolumeMaxConfirmed(false);
+        setVolumeTestNotice(
+          'Volume perangkat terdeteksi dikecilkan/disenyapkan! Naikkan kembali volume ke MAKSIMAL (100%) lalu klik Ambil Alih & Paksa Volume 100%.'
+        );
+      }
+    };
+
+    const handleLobbyAudioChange = (ev: Event) => {
+      const target = ev.target as HTMLMediaElement | null;
+      if (target && target.dataset?.cameraPreview === 'true') return;
+      if (Date.now() < suppressVolumeChecksUntilRef.current) return;
+
+      forceAllDocumentMediaMaxVolume();
+      const status = getAlarmAudioOutputStatus();
+      const ok = !status.muted && status.volume >= 0.99;
+      setVolumeAudioReady(ok);
+      if (!ok) {
+        setVolumeMaxConfirmed(false);
+        setVolumeTestNotice(
+          'Suara tab/peramban terdeteksi dibisukan atau dikecilkan. Klik Ambil Alih & Paksa Volume 100% untuk mengunci kembali suara.'
+        );
+      }
+    };
+
+    window.addEventListener('pointerdown', handleFirstLobbyGesture, { passive: true });
+    window.addEventListener('keydown', handleFirstLobbyGesture, { passive: true });
+    window.addEventListener('keydown', handleLobbyVolumeKey);
+    window.addEventListener('keyup', handleLobbyVolumeKey);
+    document.addEventListener('volumechange', handleLobbyAudioChange, true);
+    return () => {
+      window.removeEventListener('pointerdown', handleFirstLobbyGesture);
+      window.removeEventListener('keydown', handleFirstLobbyGesture);
+      window.removeEventListener('keydown', handleLobbyVolumeKey);
+      window.removeEventListener('keyup', handleLobbyVolumeKey);
+      document.removeEventListener('volumechange', handleLobbyAudioChange, true);
+    };
+  }, [stage]);
+
+  // Continuous In-Exam Audio Takeover, Instant 100% Force-Restore & Persistent Alarm
+  useEffect(() => {
+    if (stage !== 'exam') return;
+
+    const triggerVolumeTamperAlarm = (kind: VolumeTamperReason) => {
+      if (submittedRef.current) return;
+      const now = Date.now();
+      // Always snap all browser media outputs straight back to unmuted 100% first
+      forceAllDocumentMediaMaxVolume();
+
+      if (now < suppressVolumeChecksUntilRef.current) return;
+
+      suppressVolumeChecksUntilRef.current = now + 1500;
+      void restoreMaxAlarmAudioOutput().catch(() => false);
+
+      const label = formatVolumeTamperReasonLabel(kind);
+      setVolumeAlertReason(label);
+      playLoudSiren(0);
+
+      if (!shouldTriggerVolumeTamper(lastVolumeTamperTsRef.current, now)) {
+        return;
+      }
+      lastVolumeTamperTsRef.current = now;
+      setVolumeTamperCount((prev) => prev + 1);
+
+      if (activeExam) {
+        violationHistoryRef.current = recordStudentViolation({
+          examId: activeExam.id,
+          namaSiswa,
+          kelas,
+          strikeNumber: tabViolationsRef.current,
+          reason: `Volume Dikecilkan/Disenyapkan: ${label}`,
+        });
+      }
+
+      onProctorWarningRef.current?.(
+        `ALARM VOLUME: ${label}. Sistem memaksa volume kembali ke 100%!`,
+        'violation'
+      );
+      setSecurityBanner(
+        `ALARM VOLUME AKTIF: ${label}! Sistem telah memaksa suara ke 100% — pastikan penggeser fisik perangkat tetap MAKSIMAL.`
+      );
+    };
+
+    const handleExamVolumeKey = (e: KeyboardEvent) => {
+      const kind = classifyVolumeKeyboardEvent(e);
+      if (kind === 'volume_mute') {
+        e.preventDefault();
+        triggerVolumeTamperAlarm('hardware_mute_key');
+      } else if (kind === 'volume_down') {
+        e.preventDefault();
+        triggerVolumeTamperAlarm('hardware_volume_down_key');
+      }
+    };
+
+    const checkMediaAudioState = (ev?: Event) => {
+      if (submittedRef.current) return;
+      if (ev?.target instanceof HTMLElement && ev.target.dataset?.cameraPreview === 'true') {
+        return;
+      }
+
+      const now = Date.now();
+      const out = getAlarmAudioOutputStatus();
+      let res = detectMediaVolumeTamper({
+        muted: out.muted,
+        volume: out.volume,
+        audioContextState: out.contextState,
+        isTabVisible: document.visibilityState === 'visible',
+        isAlarmSuppressedCooldown: now < suppressVolumeChecksUntilRef.current,
+      });
+
+      if (!res.tampered && now >= suppressVolumeChecksUntilRef.current) {
+        const mediaEls = document.querySelectorAll<HTMLMediaElement>('audio, video');
+        for (const el of mediaEls) {
+          if (el.dataset?.cameraPreview === 'true') continue;
+          if (el.muted) {
+            res = { tampered: true, kind: 'audio_element_muted', message: null };
+            break;
+          }
+          if (typeof el.volume === 'number' && el.volume < 0.99) {
+            res = { tampered: true, kind: 'audio_element_lowered', message: null };
+            break;
+          }
+        }
+      }
+
+      // Immediately force every eligible audio/video element back to 100% unmuted
+      forceAllDocumentMediaMaxVolume();
+      setAudioSystemTakenOver(true);
+      setAudioSessionMode(out.audioSessionMode);
+
+      if (res.tampered && res.kind) {
+        triggerVolumeTamperAlarm(res.kind);
+      }
+    };
+
+    document.addEventListener('volumechange', checkMediaAudioState, true);
+    window.addEventListener('keydown', handleExamVolumeKey);
+    window.addEventListener('keyup', handleExamVolumeKey);
+    const watchdogId = window.setInterval(() => checkMediaAudioState(), 120);
+
+    return () => {
+      window.clearInterval(watchdogId);
+      document.removeEventListener('volumechange', checkMediaAudioState, true);
+      window.removeEventListener('keydown', handleExamVolumeKey);
+      window.removeEventListener('keyup', handleExamVolumeKey);
+    };
+  }, [stage, activeExam, namaSiswa, kelas]);
+
   // Continuous Camera/Mic Health + Audio Meter + Face/Eye Gaze Detection + Live Stream Sync
   useEffect(() => {
     if (stage !== 'exam' || !localStream || !activeExam || !sessionId) return;
@@ -1088,6 +1291,19 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       return;
     }
 
+    const audioOut = getAlarmAudioOutputStatus();
+    const volumeReadiness = evaluatePreExamVolumeReadiness({
+      audioEngineReady: volumeAudioReady,
+      testTonePlayed: volumeTestPlayed,
+      userConfirmedMax: volumeMaxConfirmed,
+      appVolumeLevel: audioOut.volume,
+      appMuted: audioOut.muted,
+    });
+    if (!volumeReadiness.ready && volumeReadiness.reason) {
+      setLobbyError(volumeReadiness.reason);
+      return;
+    }
+
     setStartingExam(true);
     try {
       // On-demand chunk hydration if background snapshot hasn't loaded questions yet under burst
@@ -1200,6 +1416,16 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       setSubmitError(null);
       setBackupSavedFile(null);
       setMediaLockedReason(null);
+      setVolumeAlertReason(null);
+      setVolumeTamperCount(0);
+      lastVolumeTamperTsRef.current = 0;
+      suppressVolumeChecksUntilRef.current = Date.now() + 1500;
+      void forceTakeOverStudentAudioSystem({ playChime: false })
+        .then((res) => {
+          setAudioSystemTakenOver(res.takenOver);
+          setAudioSessionMode(res.audioSessionMode);
+        })
+        .catch(() => false);
 
       const initialDurationSeconds = Math.max(60, targetExam.durasiMenit * 60);
       const nextDeadline =
@@ -1251,6 +1477,33 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       setStartingExam(false);
     }
   };
+
+  const handleTestLobbyVolume = useCallback(async () => {
+    if (volumeTesting) return;
+    setVolumeTesting(true);
+    setLobbyError(null);
+    suppressVolumeChecksUntilRef.current = Date.now() + 1400;
+    try {
+      const res = await forceTakeOverStudentAudioSystem({ playChime: true });
+      const ok = !res.muted && res.volume >= 0.99 && res.played;
+      setAudioSystemTakenOver(res.takenOver);
+      setAudioSessionMode(res.audioSessionMode);
+      setVolumeAudioReady(ok);
+      setVolumeTestPlayed(true);
+      if (ok) {
+        setVolumeTestNotice(
+          'Sistem berhasil mengambil alih & memaksa audio aplikasi ke 100%! Pastikan penggeser fisik HP/Laptop di posisi maksimal, lalu centang konfirmasi di bawah.'
+        );
+      } else {
+        setVolumeMaxConfirmed(false);
+        setVolumeTestNotice(
+          'Audio peramban masih disenyapkan/terblokir. Nyalakan suara browser/tab 100%, lalu klik Ambil Alih & Paksa Volume 100% lagi.'
+        );
+      }
+    } finally {
+      setVolumeTesting(false);
+    }
+  }, [volumeTesting]);
 
   const handleReactivateMedia = async () => {
     try {
@@ -1353,7 +1606,18 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
     const isNameReady = namaSiswa.trim().length > 0;
     const isExamReady = Boolean(selectedExamPreview);
     const isTokenReady = tokenInput.trim().length >= 4;
-    const completedSteps = [isNameReady, isExamReady, isTokenReady].filter(Boolean).length;
+    const isVolumeMaxReady = volumeAudioReady && volumeTestPlayed && volumeMaxConfirmed;
+    const liveAudioStatus = getAlarmAudioOutputStatus();
+    const audioTakeoverSummary = getAudioTakeoverStatusSummary({
+      takenOver: audioSystemTakenOver || liveAudioStatus.takenOver,
+      volume: liveAudioStatus.volume,
+      muted: liveAudioStatus.muted,
+      audioSessionMode: audioSessionMode || liveAudioStatus.audioSessionMode,
+      contextState: liveAudioStatus.contextState,
+    });
+    const completedSteps = [isNameReady, isExamReady, isTokenReady, isVolumeMaxReady].filter(
+      Boolean
+    ).length;
 
     return (
       <>
@@ -1380,20 +1644,20 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                   Masuk Ruang Ujian CBT
                 </h1>
                 <p className="mt-1.5 text-sm text-slate-600">
-                  Lengkapi identitas peserta, pilih jadwal ujian yang dibuka pengawas, lalu masukkan kode token.
+                  Lengkapi identitas peserta, pilih jadwal ujian yang dibuka pengawas, masukkan token, dan pastikan volume perangkat maksimal (100%).
                 </p>
 
-                {/* Interactive 3-Step Readiness Progress Bar */}
+                {/* Interactive 4-Step Readiness Progress Bar */}
                 <div className="glass-subtle mt-5 rounded-2xl p-3.5">
                   <div className="flex items-center justify-between text-xs mb-2.5">
                     <span className="font-semibold text-slate-700">Kesiapan Masuk Ruang Ujian</span>
                     <span className="font-mono-tabular font-bold text-emerald-800">
-                      {completedSteps}/3 langkah siap
+                      {completedSteps}/4 langkah siap
                     </span>
                   </div>
-                  <div className="flex flex-wrap sm:grid sm:grid-cols-3 gap-1.5 sm:gap-2 text-[11px] sm:text-xs">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 sm:gap-2 text-[11px] sm:text-xs">
                     <div
-                      className={`flex flex-1 min-w-fit items-center gap-1.5 sm:gap-2 rounded-xl border px-2 sm:px-2.5 py-1.5 sm:py-2 transition-colors duration-200 ${
+                      className={`flex items-center gap-1.5 sm:gap-2 rounded-xl border px-2 sm:px-2.5 py-1.5 sm:py-2 transition-colors duration-200 ${
                         isNameReady
                           ? 'border-emerald-400/60 bg-white/75 text-emerald-900 font-semibold shadow-xs'
                           : 'border-white/50 bg-white/30 text-slate-600'
@@ -1409,7 +1673,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                       <span className="whitespace-nowrap">Identitas</span>
                     </div>
                     <div
-                      className={`flex flex-1 min-w-fit items-center gap-1.5 sm:gap-2 rounded-xl border px-2 sm:px-2.5 py-1.5 sm:py-2 transition-colors duration-200 ${
+                      className={`flex items-center gap-1.5 sm:gap-2 rounded-xl border px-2 sm:px-2.5 py-1.5 sm:py-2 transition-colors duration-200 ${
                         isExamReady
                           ? 'border-emerald-400/60 bg-white/75 text-emerald-900 font-semibold shadow-xs'
                           : 'border-white/50 bg-white/30 text-slate-600'
@@ -1425,7 +1689,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                       <span className="whitespace-nowrap">Jadwal</span>
                     </div>
                     <div
-                      className={`flex flex-1 min-w-fit items-center gap-1.5 sm:gap-2 rounded-xl border px-2 sm:px-2.5 py-1.5 sm:py-2 transition-colors duration-200 ${
+                      className={`flex items-center gap-1.5 sm:gap-2 rounded-xl border px-2 sm:px-2.5 py-1.5 sm:py-2 transition-colors duration-200 ${
                         isTokenReady
                           ? 'border-emerald-400/60 bg-white/75 text-emerald-900 font-semibold shadow-xs'
                           : 'border-white/50 bg-white/30 text-slate-600'
@@ -1439,6 +1703,24 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                         {isTokenReady ? <Check className="h-3 w-3" /> : '3'}
                       </span>
                       <span className="whitespace-nowrap">Token</span>
+                    </div>
+                    <div
+                      className={`flex items-center gap-1.5 sm:gap-2 rounded-xl border px-2 sm:px-2.5 py-1.5 sm:py-2 transition-colors duration-200 ${
+                        isVolumeMaxReady
+                          ? 'border-emerald-400/60 bg-white/75 text-emerald-900 font-semibold shadow-xs'
+                          : 'border-amber-400/55 bg-amber-50/55 text-amber-950 font-medium'
+                      }`}
+                    >
+                      <span
+                        className={`flex h-4 w-4 sm:h-5 sm:w-5 shrink-0 items-center justify-center rounded-md sm:rounded-lg font-mono-tabular text-[10px] sm:text-[11px] font-bold transition-colors ${
+                          isVolumeMaxReady
+                            ? 'bg-emerald-700 text-white'
+                            : 'bg-amber-600 text-white'
+                        }`}
+                      >
+                        {isVolumeMaxReady ? <Check className="h-3 w-3" /> : '4'}
+                      </span>
+                      <span className="whitespace-nowrap">Volume 100%</span>
                     </div>
                   </div>
                 </div>
@@ -1548,6 +1830,92 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                     </div>
                   )}
 
+                  {/* Mandatory Audio System Takeover & Max-Volume Pre-Exam Gate */}
+                  <div
+                    data-testid="lobby-volume-gate"
+                    className={`rounded-2xl border p-4 space-y-3 transition-colors ${
+                      isVolumeMaxReady
+                        ? 'border-emerald-400/70 bg-emerald-500/10'
+                        : 'border-amber-400/70 bg-amber-500/10'
+                    }`}
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                      <div className="flex items-start gap-2.5 min-w-0 sm:flex-1">
+                        <span
+                          className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
+                            isVolumeMaxReady
+                              ? 'border-emerald-400/60 bg-emerald-700 text-white'
+                              : 'border-amber-400/60 bg-amber-600 text-white'
+                          }`}
+                        >
+                          <Volume2 className="h-4 w-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <h2 className="font-display text-xs sm:text-sm font-bold text-slate-900">
+                            Pengambilalihan Sistem Audio &amp; Kunci Volume 100%
+                          </h2>
+                          <p className="mt-0.5 text-[11px] leading-relaxed text-slate-700">
+                            Sistem otomatis mengambil alih saluran suara peramban dan mengunci volume ujian pada posisi <strong>100% (Maksimal)</strong>. Jika volume diturunkan atau disenyapkan saat ujian, sistem langsung memaksa suara kembali ke 100% &amp; membunyikan alarm keras.
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        data-testid="lobby-test-volume-btn"
+                        disabled={volumeTesting}
+                        onClick={handleTestLobbyVolume}
+                        className="btn-press min-h-[42px] w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-900/15 bg-white/90 px-3.5 py-2 text-xs font-bold text-slate-900 shadow-xs hover:bg-white disabled:opacity-60 whitespace-nowrap shrink-0"
+                      >
+                        <Volume2 className="h-3.5 w-3.5 text-emerald-700 shrink-0" />
+                        <span>
+                          {volumeTesting ? 'Mengambil Alih Audio...' : 'Ambil Alih & Paksa Volume 100%'}
+                        </span>
+                      </button>
+                    </div>
+
+                    <p
+                      data-testid="lobby-audio-takeover-status"
+                      className={`text-[11px] font-semibold ${
+                        audioTakeoverSummary.enforced100 ? 'text-emerald-900' : 'text-amber-900'
+                      }`}
+                    >
+                      {audioTakeoverSummary.label}
+                    </p>
+
+                    {volumeTestNotice && (
+                      <p
+                        className={`text-[11px] font-medium leading-relaxed ${
+                          volumeAudioReady && volumeTestPlayed ? 'text-emerald-900' : 'text-red-800'
+                        }`}
+                      >
+                        {volumeTestNotice}
+                      </p>
+                    )}
+
+                    <label className="flex items-start gap-2.5 cursor-pointer select-none rounded-xl border border-white/65 bg-white/55 px-3 py-2.5 text-xs text-slate-800 hover:bg-white/80">
+                      <input
+                        type="checkbox"
+                        data-testid="lobby-confirm-volume-checkbox"
+                        checked={volumeMaxConfirmed}
+                        disabled={!volumeTestPlayed || !volumeAudioReady}
+                        onChange={(e) => {
+                          setVolumeMaxConfirmed(e.target.checked);
+                          if (e.target.checked) {
+                            setLobbyError(null);
+                            setVolumeTestNotice(
+                              'Pengambilalihan audio & volume maksimal (100%) aktif — Anda siap masuk ruang ujian.'
+                            );
+                          }
+                        }}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-400 text-emerald-700 accent-emerald-700 disabled:opacity-50"
+                      />
+                      <span className="leading-snug font-medium">
+                        Saya mengizinkan sistem mengunci audio aplikasi ke 100% dan telah menaikkan penggeser volume fisik HP/Laptop ke <strong>MAKSIMAL (100%)</strong>.
+                      </span>
+                    </label>
+                  </div>
+
                   {lobbyError && (
                     <div className="rounded-xl border border-red-300/70 bg-red-500/15 backdrop-blur-xs px-3.5 py-2.5 text-xs font-medium text-red-900">
                       {lobbyError}
@@ -1611,6 +1979,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                         <div className="flex items-center gap-4">
                           <video
                             ref={previewVideoRef}
+                            data-camera-preview="true"
                             autoPlay
                             playsInline
                             muted
@@ -1734,6 +2103,12 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                     <ShieldAlert className="h-4 w-4 shrink-0 text-red-600 mt-0.5" />
                     <span>
                       Batas keluar maksimal <strong>3x</strong>. Lebih dari 3x atau lewat 30 detik, jawaban dikirim otomatis sebagai <strong>Pelanggaran</strong>.
+                    </span>
+                  </li>
+                  <li className="flex items-start gap-2.5">
+                    <VolumeX className="h-4 w-4 shrink-0 text-red-600 mt-0.5" />
+                    <span>
+                      Volume perangkat wajib <strong>MAKSIMAL (100%)</strong>. Mensenyapkan atau mengecilkan volume saat ujian memicu <strong>alarm keras</strong> &amp; tercatat di pengawas.
                     </span>
                   </li>
                 </ul>
@@ -1899,7 +2274,14 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                 type="button"
                 onClick={() => {
                   stopLoudSiren();
+                  releaseAudioSessionKeepalive();
+                  setAudioSystemTakenOver(false);
+                  setAudioSessionMode('standard');
                   setPersistentAlarmOnSummary(false);
+                  setVolumeAlertReason(null);
+                  setVolumeTestPlayed(false);
+                  setVolumeMaxConfirmed(false);
+                  setVolumeTestNotice(null);
                   setBackupSavedFile(null);
                   setStage('lobby');
                   setSubmittedSummary(null);
@@ -2291,6 +2673,63 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           </div>
         )}
 
+        {/* Blocking Volume Tamper Alarm Modal when student mutes or lowers volume */}
+        {volumeAlertReason && (
+          <div
+            data-testid="volume-tamper-alarm-modal"
+            className="fixed inset-0 z-[55] flex items-center justify-center bg-red-950/80 p-4 backdrop-blur-md"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="volume-alarm-title"
+          >
+            <div className="glass-modal w-full max-w-md border-2 border-red-400/85 p-6 text-center">
+              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-red-500/20 text-red-600 border border-red-300/70">
+                <VolumeX className="h-8 w-8" />
+              </div>
+
+              <h2 id="volume-alarm-title" className="mt-3 font-display text-lg font-extrabold text-red-700">
+                ALARM! VOLUME DISENYAPKAN / DIKECILKAN
+              </h2>
+              <p className="mt-1.5 text-xs font-semibold text-slate-700">
+                {volumeAlertReason}
+              </p>
+
+              <div className="mt-4 rounded-2xl border border-red-300/70 bg-red-500/10 px-4 py-3 text-xs leading-relaxed text-red-900">
+                Volume perangkat wajib tetap berada di posisi <strong>MAKSIMAL (100%)</strong> selama ujian berlangsung. Segera naikkan kembali volume HP/Laptop Anda ke 100%, lalu tekan tombol di bawah untuk menguji suara dan mematikan alarm.
+              </div>
+
+              {volumeTamperCount > 0 && (
+                <p className="mt-2.5 font-mono-tabular text-[11px] font-semibold text-slate-600">
+                  Peringatan volume tercatat ke pengawas: {volumeTamperCount}x
+                </p>
+              )}
+
+              <button
+                type="button"
+                data-testid="volume-alarm-resume-btn"
+                onClick={async () => {
+                  suppressVolumeChecksUntilRef.current = Date.now() + 1600;
+                  await restoreMaxAlarmAudioOutput().catch(() => false);
+                  stopLoudSiren();
+                  void playVolumeCalibrationTone().catch(() => null);
+                  setVolumeAlertReason(null);
+                  setSecurityBanner(null);
+                  if (activeExam) {
+                    violationHistoryRef.current = markLastViolationReturned({
+                      examId: activeExam.id,
+                      namaSiswa,
+                      kelas,
+                    });
+                  }
+                }}
+                className="btn-press mt-5 min-h-[46px] w-full rounded-xl bg-emerald-700 px-4 py-3 text-xs sm:text-sm font-bold text-white hover:bg-emerald-800"
+              >
+                Volume Sudah Maksimal (100%) — Matikan Alarm
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Blocking Media Lock Modal if camera or microphone disabled */}
         {mediaLockedReason && (
           <div
@@ -2404,6 +2843,30 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+              <div className="hidden sm:block text-right pr-2.5 border-r border-white/60">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                  Suara Ujian
+                </p>
+                <p
+                  data-testid="exam-volume-status"
+                  className={`inline-flex items-center gap-1 font-mono-tabular text-xs font-bold ${
+                    volumeAlertReason ? 'text-red-700' : 'text-emerald-800'
+                  }`}
+                >
+                  {volumeAlertReason ? (
+                    <>
+                      <VolumeX className="h-3.5 w-3.5 shrink-0" />
+                      <span>Dikecilkan!</span>
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>Audio Terkunci 100%</span>
+                    </>
+                  )}
+                </p>
+              </div>
+
               <div className="text-right pr-2.5 border-r border-white/60">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
                   Progres
@@ -2668,6 +3131,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
               <div className="flex items-center gap-3">
                 <video
                   ref={videoRef}
+                  data-camera-preview="true"
                   autoPlay
                   playsInline
                   muted
